@@ -38,7 +38,7 @@ test_basic() {
     fi
     
     echo "Running basic test for $TEST_DURATION seconds..."
-    if timeout $((TEST_DURATION + 2)) "$RT_DEMO_PATH" $TEST_DURATION > test_output.log 2>&1; then
+    if timeout $((TEST_DURATION + 20)) "$RT_DEMO_PATH" $TEST_DURATION > test_output.log 2>&1; then
         echo -e "${GREEN}✓ Basic test passed${NC}"
         return 0
     else
@@ -91,12 +91,13 @@ test_latency() {
 test_signal_handling() {
     echo -e "\n${YELLOW}Test 5: Signal handling${NC}"
     
-    "$RT_DEMO_PATH" 30 &
+    "$RT_DEMO_PATH" 30 > test_output.log 2>&1 &
     PID=$!
     sleep 2
     kill -INT $PID
     
-    if wait $PID 2>/dev/null; then
+    # A clean stop exits 0 and still reports what was measured
+    if wait $PID 2>/dev/null && grep -q "LATENCY STATISTICS" test_output.log; then
         echo -e "${GREEN}✓ Signal handling working${NC}"
         return 0
     else
@@ -175,11 +176,8 @@ main() {
     if [[ $tests_passed -eq $tests_total ]]; then
         echo -e "${GREEN}✓ All tests passed!${NC}"
         exit 0
-    elif [[ $tests_passed -gt $((tests_total / 2)) ]]; then
-        echo -e "${YELLOW}⚠ Most tests passed${NC}"
-        exit 0
     else
-        echo -e "${RED}✗ Many tests failed${NC}"
+        echo -e "${RED}✗ $((tests_total - tests_passed)) test(s) failed${NC}"
         exit 1
     fi
 }

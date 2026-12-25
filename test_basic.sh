@@ -6,6 +6,8 @@ set -e
 echo "=== RT Demo Basic Test (No Root Required) ==="
 
 RT_DEMO="./rt_demo"
+OUTPUT=$(mktemp)
+trap 'rm -f "$OUTPUT"' EXIT
 
 # Test 1: Binary exists and is executable
 echo "Test 1: Binary check..."
@@ -16,21 +18,22 @@ else
     exit 1
 fi
 
-# Test 2: Help/version output (run for 1 second and kill)
+# Test 2: A one-second run has to finish on its own and exit 0
 echo "Test 2: Basic execution..."
-timeout 3 "$RT_DEMO" 1 > /tmp/rt_demo_output.log 2>&1 || true
+status=0
+timeout 20 "$RT_DEMO" 1 > "$OUTPUT" 2>&1 || status=$?
 
-if grep -q "PREEMPT_RT KERNEL DEMO" /tmp/rt_demo_output.log; then
-    echo "✓ Application starts correctly"
+if [[ $status -eq 0 ]] && grep -q "PREEMPT_RT KERNEL DEMO" "$OUTPUT"; then
+    echo "✓ Application runs and exits cleanly"
 else
-    echo "✗ Application failed to start properly"
-    cat /tmp/rt_demo_output.log
+    echo "✗ Application failed (exit status $status)"
+    cat "$OUTPUT"
     exit 1
 fi
 
 # Test 3: CPU configuration detection
 echo "Test 3: CPU configuration detection..."
-if grep -q "RT CPU CONFIGURATION" /tmp/rt_demo_output.log; then
+if grep -q "RT CPU CONFIGURATION" "$OUTPUT"; then
     echo "✓ CPU configuration detection works"
 else
     echo "✗ CPU configuration detection failed"
@@ -39,7 +42,7 @@ fi
 
 # Test 4: System information
 echo "Test 4: System information..."
-if grep -q "SYSTEM INFORMATION" /tmp/rt_demo_output.log; then
+if grep -q "SYSTEM INFORMATION" "$OUTPUT"; then
     echo "✓ System information detection works"
 else
     echo "✗ System information detection failed"
@@ -48,14 +51,38 @@ fi
 
 # Test 5: Check for expected warnings (normal without root)
 echo "Test 5: Expected warnings check..."
-if grep -q "Warning.*Could not.*memory.*limit\|Operation not permitted" /tmp/rt_demo_output.log; then
+if grep -q "Warning.*Could not.*memory.*limit\|Operation not permitted" "$OUTPUT"; then
     echo "✓ Expected warnings present (normal without root privileges)"
 else
     echo "⚠ No permission warnings found (might be running with elevated privileges)"
 fi
 
-# Cleanup
-rm -f /tmp/rt_demo_output.log
+# Test 6: Latency measurement works without privileges too
+echo "Test 6: Latency statistics..."
+if grep -q "LATENCY STATISTICS" "$OUTPUT" && grep -q "Maximum latency:" "$OUTPUT"; then
+    echo "✓ Latency statistics reported"
+else
+    echo "✗ No latency statistics"
+    cat "$OUTPUT"
+    exit 1
+fi
+
+# Test 7: Command line handling
+echo "Test 7: Command line handling..."
+if "$RT_DEMO" --help | grep -q "Usage:"; then
+    echo "✓ --help prints usage"
+else
+    echo "✗ --help failed"
+    exit 1
+fi
+status=0
+"$RT_DEMO" not-a-number > /dev/null 2>&1 || status=$?
+if [[ $status -eq 2 ]]; then
+    echo "✓ Invalid duration rejected"
+else
+    echo "✗ Invalid duration gave exit status $status, expected 2"
+    exit 1
+fi
 
 echo "=== Basic Test Summary ==="
 echo "✓ All basic tests passed!"
