@@ -16,6 +16,7 @@
 #include <sys/resource.h>
 #include <sys/utsname.h>
 #include <string.h>
+#include <strings.h>
 #include <signal.h>
 #include <errno.h>
 #include <limits.h>
@@ -54,8 +55,12 @@ static int rt_thread_done = 0;
 static volatile sig_atomic_t received_signal = 0;
 static cpu_config_t cpu_config = {0};
 static int memory_locked = 0;
+// Set by the unit tests to stand in for the machine's last CPU number
+static int last_cpu_override = -1;
 
 // Function declarations
+int last_cpu_in_list(const char* list);
+int last_possible_cpu(void);
 void parse_cpu_list(const char* cpu_list, int* cpu_array, int* count);
 char* find_cmdline_param(const char* cmdline, const char* name);
 void parse_rt_cmdline(const char* cmdline, cpu_config_t* config);
@@ -88,50 +93,105 @@ static void add_cpu(int cpu, int* cpu_array, int* count) {
     }
 }
 
-// Parse a kernel CPU list such as "2-5,8,10-15:2/4" into cpu_array.
+// The highest CPU number named in a list such as "0-5" or "0,2-3" (the format
+// of /sys/devices/system/cpu/possible), or -1 if there is none.
+int last_cpu_in_list(const char* list) {
+    long highest = -1;
+    const char *p = list;
+    
+    while (*p) {
+        if (*p >= '0' && *p <= '9') {
+            char *end;
+            errno = 0;
+            long value = strtol(p, &end, 10);
+            if (errno == 0 && value <= INT_MAX && value > highest) highest = value;
+            p = end;
+        } else {
+            p++;
+        }
+    }
+    
+    return (int)highest;
+}
+
+// The highest CPU number the kernel can have on this machine: what "N" means
+// in a kernel CPU list.
+int last_possible_cpu(void) {
+    if (last_cpu_override >= 0) return last_cpu_override;
+    
+    int last = -1;
+    FILE *fp = fopen("/sys/devices/system/cpu/possible", "r");
+    if (fp) {
+        char line[256];
+        if (fgets(line, sizeof(line), fp)) {
+            last = last_cpu_in_list(line);
+        }
+        fclose(fp);
+    }
+    if (last < 0) {
+        last = (int)sysconf(_SC_NPROCESSORS_CONF) - 1;
+    }
+    
+    return last < 0 ? 0 : last;
+}
+
+// Read one number of a CPU list at p: decimal digits, or "N" for the last
+// CPU. Returns 1 and sets *end past it, or 0 if there is no valid number.
+static int cpu_list_number(const char* p, const char** end, long last_cpu, long* value) {
+    *end = p;
+    if (*p == 'N') {
+        *value = last_cpu;
+        *end = p + 1;
+        return 1;
+    }
+    if (*p < '0' || *p > '9') return 0;
+    
+    char *num_end;
+    errno = 0;
+    *value = strtol(p, &num_end, 10);
+    *end = num_end;
+    return errno == 0;
+}
+
+// Parse a kernel CPU list such as "2-5,8,10-15:2/4" into cpu_array. As in
+// the kernel, "N" stands for the last CPU ("2-N") and "all" for every CPU.
 // Elements that are not CPU numbers - the isolcpus flags (managed_irq,
-// domain, nohz), "all", "N" - are skipped. CPU numbers are limited to what
-// a cpu_set_t can describe.
+// domain, nohz) - are skipped. CPU numbers are limited to what a cpu_set_t
+// can describe.
 void parse_cpu_list(const char* cpu_list, int* cpu_array, int* count) {
     if (!cpu_list || !cpu_array || !count) return;
     
     *count = 0;
     const char *p = cpu_list;
+    long last_cpu = last_possible_cpu();
     
     while (*p) {
-        char *end;
-        
-        if (*p < '0' || *p > '9') {
-            // Not a number: skip this element
-            while (*p && *p != ',') p++;
-            if (*p == ',') p++;
-            continue;
-        }
-        
-        errno = 0;
-        long start = strtol(p, &end, 10);
-        long last = start;
+        const char *end = p;
+        long start = 0, last = 0;
         long used = 1, group = 1;
-        int valid = (errno == 0);
+        int is_range = 0;
+        int valid;
         
-        if (*end == '-') {
-            // Range (e.g., 14-15), optionally with a stride (0-15:2/4)
-            const char *q = end + 1;
-            errno = 0;
-            last = strtol(q, &end, 10);
-            if (end == q || errno != 0) valid = 0;
-            if (valid && *end == ':') {
-                q = end + 1;
-                used = strtol(q, &end, 10);
-                if (end == q || *end != '/') {
-                    valid = 0;
-                } else {
-                    q = end + 1;
-                    group = strtol(q, &end, 10);
-                    if (end == q) valid = 0;
-                }
-                if (used <= 0 || group <= 0 || used > group) valid = 0;
+        if (strncasecmp(p, "all", 3) == 0 &&
+            (p[3] == '\0' || p[3] == ',' || p[3] == ':')) {
+            last = last_cpu;
+            end = p + 3;
+            is_range = 1;
+            valid = 1;
+        } else {
+            valid = cpu_list_number(p, &end, last_cpu, &start);
+            last = start;
+            if (valid && *end == '-') {
+                // Range (e.g., 14-15)
+                valid = cpu_list_number(end + 1, &end, last_cpu, &last);
+                is_range = 1;
             }
+        }
+        if (valid && is_range && *end == ':') {
+            // Stride: "used" CPUs out of every "group" (0-15:2/4)
+            valid = cpu_list_number(end + 1, &end, last_cpu, &used) && *end == '/' &&
+                    cpu_list_number(end + 1, &end, last_cpu, &group) &&
+                    used > 0 && group > 0 && used <= group;
         }
         if (*end != '\0' && *end != ',') valid = 0;
         
@@ -149,9 +209,21 @@ void parse_cpu_list(const char* cpu_list, int* cpu_array, int* count) {
     }
 }
 
+// Compare two kernel parameter names the way the kernel does (parameqn() in
+// kernel/params.c): '-' and '_' are the same character.
+static int param_name_equal(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        char x = (a[i] == '-') ? '_' : a[i];
+        char y = (b[i] == '-') ? '_' : b[i];
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
 // Find the parameter "name=value" on a kernel command line and return a
 // copy of the value (to be freed by the caller), or NULL if it is absent.
-// The name has to match a whole parameter, not the tail of another one.
+// The name has to match a whole parameter, not the tail of another one;
+// "rcu-nocbs" and "rcu_nocbs" are the same name.
 char* find_cmdline_param(const char* cmdline, const char* name) {
     size_t name_len = strlen(name);
     const char *p = cmdline;
@@ -163,7 +235,7 @@ char* find_cmdline_param(const char* cmdline, const char* name) {
         size_t token_len = (size_t)(p - token);
         
         if (token_len > name_len && token[name_len] == '=' &&
-            strncmp(token, name, name_len) == 0) {
+            param_name_equal(token, name, name_len)) {
             return strndup(token + name_len + 1, token_len - name_len - 1);
         }
     }

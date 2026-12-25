@@ -56,12 +56,56 @@ static void test_cpu_lists(void) {
     check_list("0-11:2/4", stride, COUNT(stride));
     check_list("2,2-5,3", range, COUNT(range));         // duplicates collapse
     check_list("", NULL, 0);
-    check_list("all", NULL, 0);
     check_list("5-2", NULL, 0);                         // reversed range
     check_list("1-", NULL, 0);
     check_list("0-3:0/2", NULL, 0);                     // bad stride
     check_list("99999999999999999999", NULL, 0);        // out of range
     check_list("0-99999", NULL, 0);                     // beyond cpu_set_t
+
+    // "N" is the last CPU and "all" is every CPU, as in the kernel's lists.
+    // The tests pretend to run on an 8-CPU machine.
+    const int from2[] = { 2, 3, 4, 5, 6, 7 };
+    const int last[] = { 7 };
+    const int all8[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    const int even8[] = { 0, 2, 4, 6 };
+    const int ends[] = { 0, 7 };
+
+    last_cpu_override = 7;
+    check_list("2-N", from2, COUNT(from2));
+    check_list("N", last, COUNT(last));
+    check_list("N-N", last, COUNT(last));
+    check_list("0,N", ends, COUNT(ends));
+    check_list("0-N:1/2", even8, COUNT(even8));
+    check_list("all", all8, COUNT(all8));
+    check_list("ALL", all8, COUNT(all8));               // the kernel ignores case here
+    check_list("all:1/2", even8, COUNT(even8));
+    check_list("managed_irq,domain,2-N", from2, COUNT(from2));
+    check_list("nohz,all", all8, COUNT(all8));
+    check_list("n", NULL, 0);                           // only the capital letter
+    check_list("2-n", NULL, 0);
+    check_list("N2", NULL, 0);
+    check_list("allx", NULL, 0);
+    check_list("9-N", NULL, 0);                         // starts after the last CPU
+    check_list("3:1/2", NULL, 0);                       // a stride needs a range
+    check_list("2- 5", NULL, 0);
+    check_list("2--5", NULL, 0);
+    last_cpu_override = 99999;
+    check_list("0-N", NULL, 0);                         // beyond cpu_set_t
+    last_cpu_override = -1;
+
+    // Without the override the machine's own last CPU is used.
+    {
+        int own[MAX_CPUS];
+        int own_count = 0;
+        int want = last_possible_cpu();
+        parse_cpu_list("N", own, &own_count);
+        if (want >= 0 && own_count == 1 && own[0] == want) {
+            printf("ok   cpu list \"N\" is CPU %d here\n", want);
+        } else {
+            failures++;
+            printf("FAIL cpu list \"N\": count %d, last possible CPU %d\n", own_count, want);
+        }
+    }
 
     // A list longer than the table is cut at MAX_CPUS, not overrun.
     int cpus[MAX_CPUS];
@@ -90,6 +134,28 @@ static void check_param(const char *cmdline, const char *name, const char *want)
     free(got);
 }
 
+static void check_last_cpu(const char *possible, int want) {
+    int got = last_cpu_in_list(possible);
+
+    if (got == want) {
+        printf("ok   last CPU of \"%s\"\n", possible);
+    } else {
+        failures++;
+        printf("FAIL last CPU of \"%s\": got %d, want %d\n", possible, got, want);
+    }
+}
+
+// The format of /sys/devices/system/cpu/possible
+static void test_last_cpu(void) {
+    check_last_cpu("0-5\n", 5);
+    check_last_cpu("0\n", 0);
+    check_last_cpu("0-255", 255);
+    check_last_cpu("0,2-3\n", 3);
+    check_last_cpu("", -1);
+    check_last_cpu("\n", -1);
+    check_last_cpu("junk", -1);
+}
+
 static void test_params(void) {
     check_param("ro quiet isolcpus=2-5 splash", "isolcpus", "2-5");
     check_param("isolcpus=2-5 ro", "isolcpus", "2-5");
@@ -100,6 +166,12 @@ static void test_params(void) {
     check_param("ro isolcpus quiet", "isolcpus", NULL);           // no value
     check_param("ro rcu_nocb_poll rcu_nocbs=3", "rcu_nocbs", "3");
     check_param("", "isolcpus", NULL);
+    // The kernel treats '-' and '_' in parameter names as the same character.
+    check_param("ro rcu-nocbs=3 quiet", "rcu_nocbs", "3");
+    check_param("ro nohz-full=2-N", "nohz_full", "2-N");
+    check_param("ro nohz_full=2-5", "nohz-full", "2-5");
+    check_param("ro nohzXfull=2-5", "nohz_full", NULL);
+    check_param("ro isolcpus=managed_irq,2-5", "isolcpus", "managed_irq,2-5");  // values keep their dashes
 }
 
 static void test_cmdline(void) {
@@ -122,6 +194,15 @@ static void test_cmdline(void) {
     expect_cpus("cmdline: rcu_nocbs", config.rcu_nocbs_cpus, config.rcu_nocbs_count, pair, 2);
     expect_cpus("cmdline: nohz_full", config.nohz_full_cpus, config.nohz_full_count, all30, 30);
 
+    const int from2[] = { 2, 3 };
+    const int all4[] = { 0, 1, 2, 3 };
+    last_cpu_override = 3;
+    parse_rt_cmdline("ro isolcpus=domain,2-N rcu-nocbs=all nohz-full=2-N", &config);
+    last_cpu_override = -1;
+    expect_cpus("cmdline: isolcpus with N", config.isolated_cpus, config.isolated_count, from2, 2);
+    expect_cpus("cmdline: rcu-nocbs=all", config.rcu_nocbs_cpus, config.rcu_nocbs_count, all4, 4);
+    expect_cpus("cmdline: nohz-full with N", config.nohz_full_cpus, config.nohz_full_count, from2, 2);
+
     parse_rt_cmdline("ro quiet", &config);
     expect_cpus("cmdline: nothing configured", config.isolated_cpus,
                 config.isolated_count + config.rcu_nocbs_count + config.nohz_full_count, NULL, 0);
@@ -129,6 +210,7 @@ static void test_cmdline(void) {
 
 int main(void) {
     test_cpu_lists();
+    test_last_cpu();
     test_params();
     test_cmdline();
 

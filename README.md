@@ -235,6 +235,11 @@ nohz=on
 - **nohz_full**: Eliminates periodic timer interrupts on isolated CPUs
 - **irqaffinity**: Routes hardware interrupts to non-isolated CPUs
 
+The program reads `isolcpus=`, `rcu_nocbs=` and `nohz_full=` the way the kernel
+does: lists and ranges (`2-5,8`), strides (`0-15:2/4`), `N` for the last CPU
+(`2-N`) and `all` for every CPU. Dashes and underscores in the parameter names
+are interchangeable (`rcu-nocbs=` is `rcu_nocbs=`).
+
 ## Development Workflow
 
 ### 1. Build and Test
