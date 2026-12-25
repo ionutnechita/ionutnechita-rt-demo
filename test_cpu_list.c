@@ -208,7 +208,31 @@ static void test_cmdline(void) {
                 config.isolated_count + config.rcu_nocbs_count + config.nohz_full_count, NULL, 0);
 }
 
+static void check_capacity(int duration, int want) {
+    int got = sample_capacity_for(duration);
+
+    if (got == want) {
+        printf("ok   sample buffer for %d s\n", duration);
+    } else {
+        failures++;
+        printf("FAIL sample buffer for %d s: got %d samples, want %d\n", duration, got, want);
+    }
+}
+
+// The sample buffer has room for the whole requested duration (one sample
+// per millisecond plus a second of slack), up to an hour.
+static void test_sample_capacity(void) {
+    check_capacity(1, 2000);
+    check_capacity(10, 11000);
+    check_capacity(30, 31000);
+    check_capacity(60, 61000);
+    check_capacity(MAX_BUFFER_SECONDS, (MAX_BUFFER_SECONDS + 1) * 1000);
+    check_capacity(MAX_BUFFER_SECONDS + 1, (MAX_BUFFER_SECONDS + 1) * 1000);
+    check_capacity(MAX_DURATION, (MAX_BUFFER_SECONDS + 1) * 1000);
+}
+
 int main(void) {
+    test_sample_capacity();
     test_cpu_lists();
     test_last_cpu();
     test_params();

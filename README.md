@@ -111,8 +111,11 @@ sudo ./bazel-bin/rt_demo 60
 ```
 
 The measurement thread runs with `SCHED_RR` priority 99 and wakes up every
-millisecond. It stores at most 10000 samples, so a run ends after about
-10 seconds even if a longer duration is given.
+millisecond. Every sample is kept for the statistics: the sample buffer is
+sized for the requested duration (1000 samples per second, about 8 kB per
+second of run time) and is allocated before the measurement starts. The buffer
+stops growing at one hour (3601000 samples, about 27 MiB), so a run longer than
+3600 seconds ends after about an hour, when the buffer is full.
 
 Run without root, the program warns that it could not lock memory or get
 real-time priority and measures under `SCHED_OTHER` instead; the statistics are
@@ -196,7 +199,7 @@ RT thread pinned to CPU 14
 RT thread started with priority 99 on CPU 14
 
 === LATENCY STATISTICS ===
-Samples collected: 10000
+Samples collected: 29874
 Scheduling: SCHED_RR, priority 99
 Minimum latency: 1234 ns (1.23 μs)
 Average latency: 3456 ns (3.46 μs)

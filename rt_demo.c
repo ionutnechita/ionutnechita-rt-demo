@@ -22,13 +22,15 @@
 #include <limits.h>
 
 #define NSEC_PER_SEC 1000000000L
-#define MAX_SAMPLES 10000
+#define SAMPLES_PER_SEC 1000        // the measurement thread wakes up every 1 ms
+#define MAX_BUFFER_SECONDS 3600     // longest run that is recorded in full
 #define LOAD_THREADS 4
 #define MAX_CPUS 256
 #define MAX_DURATION 86400
 
 typedef struct {
-    long long latency_samples[MAX_SAMPLES];
+    long long *latency_samples;     // allocated in main() for the requested duration
+    int sample_capacity;
     int sample_count;
     long long max_latency;
     long long min_latency;
@@ -72,6 +74,7 @@ void* rt_thread(void* arg);
 void signal_handler(int sig);
 int setup_rt_environment(void);
 int create_thread(pthread_t *thread, void *(*start)(void *), void *arg);
+int sample_capacity_for(int duration);
 void calculate_statistics(void);
 void print_system_info(void);
 
@@ -447,12 +450,12 @@ void* rt_thread(void* arg) {
     
     // Sleep period: 1ms
     sleep_time.tv_sec = 0;
-    sleep_time.tv_nsec = 1000000; // 1ms
+    sleep_time.tv_nsec = NSEC_PER_SEC / SAMPLES_PER_SEC;
     
     stats.min_latency = LLONG_MAX;
     stats.max_latency = 0;
     
-    while (!flag_is_set(&should_exit) && stats.sample_count < MAX_SAMPLES) {
+    while (!flag_is_set(&should_exit) && stats.sample_count < stats.sample_capacity) {
         clock_gettime(CLOCK_MONOTONIC, &start);
         expected_wake = timespec_to_ns(&start) + timespec_to_ns(&sleep_time);
         
@@ -486,8 +489,9 @@ void* rt_thread(void* arg) {
         }
     }
     
-    if (stats.sample_count >= MAX_SAMPLES) {
-        printf("Sample buffer full (%d samples), measurement complete\n", MAX_SAMPLES);
+    if (stats.sample_count >= stats.sample_capacity) {
+        printf("Sample buffer full (%d samples), measurement complete\n",
+               stats.sample_capacity);
     }
     printf("RT thread finished\n");
     set_flag(&rt_thread_done);
@@ -541,6 +545,17 @@ int create_thread(pthread_t *thread, void *(*start)(void *), void *arg) {
     }
     
     return err;
+}
+
+// Number of samples to make room for: every sample of a run of the given
+// duration. A sample takes at least one period, so there are at most
+// SAMPLES_PER_SEC of them per second; the extra second covers the time the
+// threads take to start and stop. Runs longer than MAX_BUFFER_SECONDS get
+// the largest buffer (about 27 MiB) and end when it is full.
+int sample_capacity_for(int duration) {
+    if (duration < 1) duration = 1;
+    if (duration > MAX_BUFFER_SECONDS) duration = MAX_BUFFER_SECONDS;
+    return (duration + 1) * SAMPLES_PER_SEC;
 }
 
 static int compare_latency(const void* a, const void* b) {
@@ -685,8 +700,10 @@ static void print_usage(FILE* out, const char* program) {
     fprintf(out, "Measure wake-up latency of a 1 ms periodic real-time thread while\n");
     fprintf(out, "%d load threads keep the other CPUs busy.\n", LOAD_THREADS);
     fprintf(out, "\n");
-    fprintf(out, "  DURATION    seconds to run, 1-%d (default: 10). The run also ends\n", MAX_DURATION);
-    fprintf(out, "              once %d samples are collected (about 10 seconds).\n", MAX_SAMPLES);
+    fprintf(out, "  DURATION    seconds to run, 1-%d (default: 10). Every sample is kept\n", MAX_DURATION);
+    fprintf(out, "              for the statistics; a run longer than %d seconds ends\n", MAX_BUFFER_SECONDS);
+    fprintf(out, "              once %d samples are collected (about %d seconds).\n",
+            sample_capacity_for(MAX_DURATION), MAX_BUFFER_SECONDS);
     fprintf(out, "  -h, --help  show this help\n");
     fprintf(out, "\n");
     fprintf(out, "Run as root for real-time priority and locked memory.\n");
@@ -729,6 +746,19 @@ int main(int argc, char *argv[]) {
     
     // Display system information
     print_system_info();
+    
+    // Room for every sample of the run. Allocated and written to here, before
+    // the memory is locked and the measurement starts, so that the
+    // measurement thread never takes a page fault on it.
+    stats.sample_capacity = sample_capacity_for(duration);
+    size_t samples_size = (size_t)stats.sample_capacity * sizeof(stats.latency_samples[0]);
+    stats.latency_samples = malloc(samples_size);
+    if (!stats.latency_samples) {
+        fprintf(stderr, "%s: cannot allocate %zu bytes for the samples: %s\n",
+                argv[0], samples_size, strerror(errno));
+        return 1;
+    }
+    memset(stats.latency_samples, 0, samples_size);
     
     // Setup RT environment
     setup_rt_environment();
@@ -805,6 +835,7 @@ int main(int argc, char *argv[]) {
     
     // Calculate and display statistics
     calculate_statistics();
+    free(stats.latency_samples);
     
     printf("\nTest completed.\n");
     return 0;
