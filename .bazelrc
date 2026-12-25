@@ -1,12 +1,5 @@
 # Bazel configuration for RT Demo project
 
-# Use either WORKSPACE or Bzlmod (try both options)
-# Option 1: Enable WORKSPACE for backward compatibility
-common --enable_workspace
-
-# Option 2: Use Bzlmod (modern approach)
-# common --enable_bzlmod
-
 # Disable ccache for Bazel builds (causes sandbox issues)
 build --action_env=PATH=/usr/local/bin:/usr/bin:/bin
 

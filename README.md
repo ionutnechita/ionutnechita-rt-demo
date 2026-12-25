@@ -326,7 +326,6 @@ sudo ./bazel-bin/rt_demo 30
 
 ```
 rt_demo/
-├── WORKSPACE              # Bazel workspace configuration
 ├── BUILD.bazel            # Build targets and rules
 ├── .bazelrc               # Bazel configuration options
 ├── build.sh               # Build automation script
