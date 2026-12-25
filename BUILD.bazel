@@ -183,3 +183,16 @@ genrule(
     outs = ["rt_demo_docs.html"],
     cmd = "echo '<html><body><h1>RT Demo</h1><pre>' > $@ && cat $< >> $@ && echo '</pre></body></html>' >> $@",
 )
+
+# Static analysis with GCC's analyzer; the report lists what it found
+genrule(
+    name = "static_analysis",
+    srcs = ["rt_demo.c"],
+    outs = ["analysis_report.txt"],
+    cmd = "echo 'Static analysis of rt_demo.c ($(CC) -fanalyzer)' > $@ && " +
+          "if $(CC) -fanalyzer -Wall -Wextra -std=gnu99 -c $< -o /dev/null >> $@ 2>&1; " +
+          "then echo 'Analyzer finished.' >> $@; " +
+          "else echo 'Analyzer could not run (it needs GCC 10 or newer).' >> $@; fi",
+    tags = ["manual"],
+    toolchains = ["@rules_cc//cc:current_cc_toolchain"],
+)
