@@ -25,7 +25,6 @@ typedef struct {
     long long max_latency;
     long long min_latency;
     long long total_latency;
-    int running;
     int rt_scheduled;   // 1 if the measurement ran with a real-time policy
 } rt_stats_t;
 
@@ -41,7 +40,11 @@ typedef struct {
 
 static rt_stats_t stats = {0};
 static pthread_t load_threads[LOAD_THREADS];
-static volatile int should_exit = 0;
+// Flags shared between the threads and the signal handler; accessed only
+// through the helpers below.
+static int should_exit = 0;
+static int rt_thread_done = 0;
+static volatile sig_atomic_t received_signal = 0;
 static cpu_config_t cpu_config = {0};
 static int memory_locked = 0;
 
@@ -59,6 +62,14 @@ int setup_rt_environment(void);
 int create_thread(pthread_t *thread, void *(*start)(void *), void *arg);
 void calculate_statistics(void);
 void print_system_info(void);
+
+static int flag_is_set(const int *flag) {
+    return __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+}
+
+static void set_flag(int *flag) {
+    __atomic_store_n(flag, 1, __ATOMIC_RELEASE);
+}
 
 // Append a CPU to the list unless it is already there or the list is full
 static void add_cpu(int cpu, int* cpu_array, int* count) {
@@ -241,7 +252,7 @@ void detect_rt_cpu_config() {
 
 // Function to convert timespec to nanoseconds
 long long timespec_to_ns(struct timespec *ts) {
-    return ts->tv_sec * NSEC_PER_SEC + ts->tv_nsec;
+    return (long long)ts->tv_sec * NSEC_PER_SEC + ts->tv_nsec;
 }
 
 // Function to set CPU affinity
@@ -269,36 +280,36 @@ void* load_thread(void* arg) {
     CPU_ZERO(&cpuset);
     
     // Add all CPUs except isolated ones
-    for (int cpu = 0; cpu < cpu_config.total_cpus; cpu++) {
-        int is_isolated = 0;
-        for (int i = 0; i < cpu_config.isolated_count; i++) {
-            if (cpu == cpu_config.isolated_cpus[i]) {
-                is_isolated = 1;
-                break;
-            }
-        }
-        if (!is_isolated) {
+    int usable_cpus = 0;
+    for (int cpu = 0; cpu < cpu_config.total_cpus && cpu < CPU_SETSIZE; cpu++) {
+        if (!cpu_in_list(cpu, cpu_config.isolated_cpus, cpu_config.isolated_count)) {
             CPU_SET(cpu, &cpuset);
+            usable_cpus++;
         }
     }
     
-    if (sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0) {
-        printf("Load thread %d avoiding isolated CPUs\n", thread_id);
+    if (cpu_config.isolated_count > 0 && usable_cpus > 0) {
+        if (sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+            printf("Load thread %d avoiding isolated CPUs\n", thread_id);
+        } else {
+            printf("Warning: Load thread %d could not avoid isolated CPUs: %s\n",
+                   thread_id, strerror(errno));
+        }
     }
     
-    // Initialize random seed based on thread_id
-    srand((unsigned int)thread_id + (unsigned int)time(NULL));
+    // Per-thread random state: rand() is not safe to share between threads
+    unsigned int seed = (unsigned int)thread_id + (unsigned int)time(NULL);
     
-    while (!should_exit) {
+    while (!flag_is_set(&should_exit)) {
         // CPU intensive operations
         for (int i = 0; i < 100000; i++) {
-            volatile double result = (rand() % 1000) * 3.14159;
-            result = result / ((rand() % 1000) + 1);
+            volatile double result = (rand_r(&seed) % 1000) * 3.14159;
+            result = result / ((rand_r(&seed) % 1000) + 1);
             (void)result; // avoid unused warning
         }
         
         // I/O operations - replace usleep with nanosleep
-        struct timespec delay = {0, (rand() % 1000) * 1000}; // 0-1000 microseconds
+        struct timespec delay = {0, (rand_r(&seed) % 1000) * 1000}; // 0-1000 microseconds
         nanosleep(&delay, NULL);
     }
     
@@ -356,9 +367,8 @@ void* rt_thread(void* arg) {
     
     stats.min_latency = LLONG_MAX;
     stats.max_latency = 0;
-    stats.running = 1;
     
-    while (!should_exit && stats.sample_count < MAX_SAMPLES) {
+    while (!flag_is_set(&should_exit) && stats.sample_count < MAX_SAMPLES) {
         clock_gettime(CLOCK_MONOTONIC, &start);
         expected_wake = timespec_to_ns(&start) + timespec_to_ns(&sleep_time);
         
@@ -383,24 +393,28 @@ void* rt_thread(void* arg) {
             }
             
             stats.sample_count++;
-        }
-        
-        // Show progress every 1000 samples
-        if (stats.sample_count % 1000 == 0) {
-            printf("Samples collected: %d, current latency: %lld ns\n", 
-                   stats.sample_count, latency);
+            
+            // Show progress every 1000 samples
+            if (stats.sample_count % 1000 == 0) {
+                printf("Samples collected: %d, current latency: %lld ns\n", 
+                       stats.sample_count, latency);
+            }
         }
     }
     
-    stats.running = 0;
+    if (stats.sample_count >= MAX_SAMPLES) {
+        printf("Sample buffer full (%d samples), measurement complete\n", MAX_SAMPLES);
+    }
     printf("RT thread finished\n");
+    set_flag(&rt_thread_done);
     return NULL;
 }
 
-// Signal handler
+// Signal handler: only records the request. printf() is not safe to call
+// here; main() reports the signal once it wakes up.
 void signal_handler(int sig) {
-    printf("\nReceived signal %d, stopping...\n", sig);
-    should_exit = 1;
+    received_signal = sig;
+    set_flag(&should_exit);
 }
 
 // Setup for real-time execution
@@ -617,8 +631,21 @@ int main(int argc, char *argv[]) {
     setup_rt_environment();
     
     // Register signal handlers
-    signal(SIGINT, signal_handler);
-    signal(SIGTERM, signal_handler);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    
+    // Have the signals delivered to the main thread only, so they do not cut
+    // short the timed sleeps in the measurement thread. New threads inherit
+    // the mask set here.
+    sigset_t stop_signals, previous_mask;
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGINT);
+    sigaddset(&stop_signals, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &stop_signals, &previous_mask);
     
     // Start load threads
     printf("Starting %d load threads...\n", LOAD_THREADS);
@@ -627,6 +654,10 @@ int main(int argc, char *argv[]) {
         int err = create_thread(&load_threads[i], load_thread, &thread_ids[i]);
         if (err != 0) {
             fprintf(stderr, "pthread_create load_thread: %s\n", strerror(err));
+            set_flag(&should_exit);
+            for (int j = 0; j < i; j++) {
+                pthread_join(load_threads[j], NULL);
+            }
             return 1;
         }
     }
@@ -636,19 +667,36 @@ int main(int argc, char *argv[]) {
     int err = create_thread(&rt_thread_id, rt_thread, NULL);
     if (err != 0) {
         fprintf(stderr, "pthread_create rt_thread: %s\n", strerror(err));
+        set_flag(&should_exit);
+        for (int i = 0; i < LOAD_THREADS; i++) {
+            pthread_join(load_threads[i], NULL);
+        }
         return 1;
     }
     
-    // Wait for specified duration or until all samples are collected
-    sleep(duration);
-    should_exit = 1;
+    pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
+    
+    // Wait for the specified duration, a signal, or until all samples are
+    // collected, whichever comes first
+    struct timespec now, deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += duration;
+    while (!flag_is_set(&should_exit) && !flag_is_set(&rt_thread_done)) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (timespec_to_ns(&now) >= timespec_to_ns(&deadline)) break;
+        struct timespec poll_interval = {0, 50000000}; // 50ms
+        nanosleep(&poll_interval, NULL);
+    }
+    if (received_signal) {
+        printf("\nReceived signal %d, stopping...\n", (int)received_signal);
+    }
+    set_flag(&should_exit);
     
     // Wait for all threads to finish
     printf("Stopping threads...\n");
     pthread_join(rt_thread_id, NULL);
     
     for (int i = 0; i < LOAD_THREADS; i++) {
-        pthread_cancel(load_threads[i]);
         pthread_join(load_threads[i], NULL);
     }
     
