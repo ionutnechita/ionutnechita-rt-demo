@@ -15,22 +15,35 @@ A comprehensive application to demonstrate and benchmark PREEMPT_RT kernel capab
 - Linux kernel with PREEMPT_RT patch (recommended)
 - GCC or Clang compiler
 - pthread and rt libraries
-- Root privileges for real-time scheduling
+- Root privileges for real-time scheduling and locked memory. Without them the
+  program still runs, but measures under the normal scheduler and says so.
+
+## Building with Make
+
+```bash
+make          # builds ./rt_demo
+make check    # unit tests + test_basic.sh, no root required
+make clean
+```
 
 ## Building with Bazel
 
 ### Prerequisites
 
-Install Bazel on your system:
+The build is written for Bazel 9 with Bzlmod (`MODULE.bazel`); the exact version
+is pinned in `.bazelversion`. The simplest way to get it is
+[Bazelisk](https://github.com/bazelbuild/bazelisk), which downloads the pinned
+version on first use:
 ```bash
-# On Ubuntu/Debian
-sudo apt install bazel
+curl -L -o ~/.local/bin/bazel \
+  https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
+chmod +x ~/.local/bin/bazel
 
-# On openSUSE
-sudo zypper install bazel
-
-# Or download from https://bazel.build/install
+# Or install Bazel itself: https://bazel.build/install
 ```
+
+`build.sh` uses `bazel` if it is in `PATH`, otherwise `bazelisk`; set `BAZEL` to
+use another launcher.
 
 ### Quick Build
 
@@ -67,6 +80,9 @@ bazel build --config=asan //:rt_demo_asan
 bazel build --config=tsan //:rt_demo_tsan
 ```
 
+The sanitizer targets need the compiler's runtime libraries (`libasan`,
+`libtsan`), which most distributions package separately.
+
 ## Available Targets
 
 | Target | Description |
@@ -89,15 +105,32 @@ sudo ./bazel-bin/rt_demo
 
 # Stop early with Ctrl+C
 sudo ./bazel-bin/rt_demo 60
+
+# Usage
+./bazel-bin/rt_demo --help
 ```
+
+The measurement thread runs with `SCHED_RR` priority 99 and wakes up every
+millisecond. It stores at most 10000 samples, so a run ends after about
+10 seconds even if a longer duration is given.
+
+Run without root, the program warns that it could not lock memory or get
+real-time priority and measures under `SCHED_OTHER` instead; the statistics are
+then marked as not being real-time latencies.
 
 ## Testing
 
 ```bash
-# Run test suite
-./build.sh test
+# Tests that need no privileges: command line parsing unit tests and a
+# short unprivileged run
+bazel test //:cpu_list_test //:rt_demo_basic_test
+./build.sh test-basic
 
-# Or manually
+# Full suite (asks which tests to run; the full one uses sudo)
+./build.sh test
+./build.sh test-full
+
+# The full suite as a Bazel target (tagged manual, meant to be run as root)
 bazel test //:rt_demo_test
 ```
 
@@ -125,10 +158,14 @@ OPTIONS:
 
 TARGETS:
   rt_demo              Standard build (default)
-  all                  Build all variants
-  test                 Run tests
+  rt_demo_debug, rt_demo_release, rt_demo_profile, rt_demo_asan, rt_demo_tsan
+  all                  Build all variants (sanitizer variants are skipped
+                       if their runtime libraries are missing)
+  test                 Run tests (asks: basic, full, or both)
+  test-basic           Run basic tests only (no root required)
+  test-full            Run full RT tests only (uses sudo)
   docs                 Generate documentation
-  analysis             Run static analysis
+  analysis             Run static analysis (gcc -fanalyzer)
 ```
 
 ## Example Output
@@ -147,7 +184,8 @@ Recommended for RT: CPU 14 (isolated + nocb + nohz)
 
 === SYSTEM INFORMATION ===
 Kernel: Linux version 6.16.0-rc6-lowlatency-sunlight1 ... SMP PREEMPT_RT
-RT Kernel: Probably RT (detected: lowlatency/rt in version)
+RT Kernel: PREEMPT_RT in kernel version
+RT Kernel: Active (/sys/kernel/realtime = 1)
 CPU cores: 16
 
 Starting 4 load threads...
@@ -159,6 +197,7 @@ RT thread started with priority 99 on CPU 14
 
 === LATENCY STATISTICS ===
 Samples collected: 10000
+Scheduling: SCHED_RR, priority 99
 Minimum latency: 1234 ns (1.23 μs)
 Average latency: 3456 ns (3.46 μs)
 Maximum latency: 12789 ns (12.79 μs)
@@ -244,9 +283,9 @@ cat ./bazel-bin/analysis_report.txt
 
 ### Common Issues
 
-1. **Permission Denied**
+1. **"Operation not permitted" warnings, `Scheduling: SCHED_OTHER`**
    ```bash
-   # Solution: Run with sudo
+   # The run had no real-time privileges. Solution: run with sudo
    sudo ./bazel-bin/rt_demo 30
    ```
 
@@ -293,13 +332,10 @@ echo -1 | sudo tee /proc/sys/kernel/sched_rt_runtime_us
 
 ### Custom CPU Configuration
 
-To test with specific CPUs:
-
-```bash
-# Edit rt_demo.c and modify cpu_config manually
-# Or use taskset to force specific CPU
-sudo taskset -c 14 ./bazel-bin/rt_demo 30
-```
+The measurement thread pins itself: to the first CPU of `isolcpus=`, else the
+first CPU of `rcu_nocbs=`, else the last CPU. Because it sets its own affinity,
+starting the program under `taskset` does not move it; to measure on another
+CPU, change the selection at the top of `rt_thread()` in `rt_demo.c`.
 
 ### Benchmarking Different Configurations
 
@@ -327,9 +363,14 @@ sudo ./bazel-bin/rt_demo 30
 ```
 rt_demo/
 ├── BUILD.bazel            # Build targets and rules
+├── MODULE.bazel           # Bazel module and dependencies (Bzlmod)
+├── MODULE.bazel.lock      # Locked dependency versions
+├── .bazelversion          # Bazel version used by Bazelisk
 ├── .bazelrc               # Bazel configuration options
 ├── build.sh               # Build automation script
-├── test_rt_demo.sh        # Test suite
+├── test_basic.sh          # Tests that need no root
+├── test_rt_demo.sh        # Full test suite (run as root)
+├── test_cpu_list.c        # Unit tests for the kernel cmdline parsing
 ├── rt_demo.c              # Main application source
 ├── Makefile               # Traditional make support
 └── README.md              # This file
@@ -373,7 +414,14 @@ sudo ./bazel-bin/rt_demo 60 > modified.log
 
 # Compare results
 diff baseline.log modified.log
+```
 
+### Sample test run
+
+Recorded with an earlier version on a PREEMPT_RT kernel with CPUs 14 and 15
+isolated; a few informational lines have changed wording since.
+
+```
 sudo ./test_rt_demo.sh 
 === RT Demo Test Suite ===
 ✓ Running as root - RT privileges available
@@ -473,4 +521,4 @@ This project is released under the MIT License. See LICENSE file for details.
 
 ---
 
-**Note**: This application requires root privileges for real-time scheduling and may need specific kernel configurations for optimal performance.
+**Note**: This application requires root privileges for real-time scheduling and may need specific kernel configurations for optimal performance. Without them it runs in a degraded mode that is useful only for checking that it works.
