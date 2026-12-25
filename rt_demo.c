@@ -9,6 +9,7 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/utsname.h>
 #include <string.h>
 #include <signal.h>
 #include <errno.h>
@@ -504,31 +505,52 @@ void calculate_statistics() {
     }
 }
 
+// Print a resource limit, spelling out "unlimited"
+static void print_rlimit(const char* label, int resource, const char* unit) {
+    struct rlimit rlim;
+    
+    if (getrlimit(resource, &rlim) != 0) return;
+    
+    printf("%s: ", label);
+    if (rlim.rlim_cur == RLIM_INFINITY) {
+        printf("unlimited");
+    } else {
+        printf("%llu%s", (unsigned long long)rlim.rlim_cur, unit);
+    }
+    if (rlim.rlim_max == RLIM_INFINITY) {
+        printf(" (max: unlimited)\n");
+    } else {
+        printf(" (max: %llu%s)\n", (unsigned long long)rlim.rlim_max, unit);
+    }
+}
+
 void print_system_info() {
     FILE *fp;
-    char buffer[256];
+    char *line = NULL;
+    size_t line_size = 0;
     int rt_detected = 0;
     
     printf("=== SYSTEM INFORMATION ===\n");
     
-    // Kernel version
+    // Kernel version; an RT kernel carries PREEMPT_RT in its version string
     fp = fopen("/proc/version", "r");
     if (fp) {
-        if (fgets(buffer, sizeof(buffer), fp)) {
-            printf("Kernel: %s", buffer);
-            // Check if contains PREEMPT_RT in version
-            if (strstr(buffer, "PREEMPT_RT") != NULL) {
+        if (getline(&line, &line_size, fp) > 0) {
+            line[strcspn(line, "\n")] = '\0';
+            printf("Kernel: %s\n", line);
+            if (strstr(line, "PREEMPT_RT") != NULL) {
+                printf("RT Kernel: PREEMPT_RT in kernel version\n");
                 rt_detected = 1;
             }
         }
         fclose(fp);
     }
     
-    // Check /sys/kernel/realtime
+    // Check /sys/kernel/realtime (present on PREEMPT_RT kernels only)
     fp = fopen("/sys/kernel/realtime", "r");
     if (fp) {
-        if (fgets(buffer, sizeof(buffer), fp)) {
-            int rt_value = atoi(buffer);
+        if (getline(&line, &line_size, fp) > 0) {
+            int rt_value = atoi(line);
             if (rt_value == 1) {
                 printf("RT Kernel: Active (/sys/kernel/realtime = 1)\n");
                 rt_detected = 1;
@@ -539,70 +561,38 @@ void print_system_info() {
         fclose(fp);
     }
     
-    // Check /proc/sys/kernel/ostype for RT
-    fp = fopen("/proc/sys/kernel/ostype", "r");
-    if (fp) {
-        if (fgets(buffer, sizeof(buffer), fp)) {
-            if (strstr(buffer, "rt") != NULL || strstr(buffer, "RT") != NULL) {
-                printf("RT Kernel: Detected in ostype\n");
-                rt_detected = 1;
-            }
-        }
-        fclose(fp);
-    }
-    
-    // Check kernel config in /boot/config
-    char config_path[256];
-    snprintf(config_path, sizeof(config_path), "/boot/config-%s", "");
-    
-    // Try to read /proc/config.gz if it exists
-    fp = popen("zcat /proc/config.gz 2>/dev/null | grep CONFIG_PREEMPT_RT", "r");
-    if (fp) {
-        if (fgets(buffer, sizeof(buffer), fp)) {
-            if (strstr(buffer, "CONFIG_PREEMPT_RT=y") != NULL) {
-                printf("RT Kernel: CONFIG_PREEMPT_RT=y detected\n");
-                rt_detected = 1;
-            }
-        }
-        pclose(fp);
-    }
-    
-    // Check /proc/version for other RT indicators
-    if (!rt_detected) {
-        fp = fopen("/proc/version", "r");
+    // Check the kernel config installed in /boot
+    struct utsname uts;
+    if (uname(&uts) == 0) {
+        char config_path[sizeof(uts.release) + 32];
+        snprintf(config_path, sizeof(config_path), "/boot/config-%s", uts.release);
+        fp = fopen(config_path, "r");
         if (fp) {
-            if (fgets(buffer, sizeof(buffer), fp)) {
-                if (strstr(buffer, "lowlatency") != NULL || 
-                    strstr(buffer, "rt") != NULL ||
-                    strstr(buffer, "RT") != NULL) {
-                    printf("RT Kernel: Probably RT (detected: lowlatency/rt in version)\n");
+            while (getline(&line, &line_size, fp) > 0) {
+                if (strncmp(line, "CONFIG_PREEMPT_RT=y", 19) == 0) {
+                    printf("RT Kernel: CONFIG_PREEMPT_RT=y in %s\n", config_path);
                     rt_detected = 1;
+                    break;
                 }
             }
             fclose(fp);
         }
     }
     
+    free(line);
+    
     if (!rt_detected) {
         printf("RT Kernel: PREEMPT_RT not detected\n");
-        printf("Note: Kernel appears to have 'lowlatency' and 'PREEMPT_RT' in version name\n");
-        printf("      This suggests it's an RT kernel, but automatic detection failed\n");
+        printf("Note: On a kernel without PREEMPT_RT the latencies below are not bounded;\n");
+        printf("      expect occasional large maximum values\n");
     }
     
     // Number of cores
     printf("CPU cores: %ld\n", sysconf(_SC_NPROCESSORS_ONLN));
     
     // Check real-time limits
-    struct rlimit rlim;
-    if (getrlimit(RLIMIT_RTPRIO, &rlim) == 0) {
-        printf("RT priority limit: %ld (max: %ld)\n", 
-               (long)rlim.rlim_cur, (long)rlim.rlim_max);
-    }
-    
-    if (getrlimit(RLIMIT_RTTIME, &rlim) == 0) {
-        printf("RT time limit: %ld μs (max: %ld μs)\n", 
-               (long)rlim.rlim_cur, (long)rlim.rlim_max);
-    }
+    print_rlimit("RT priority limit", RLIMIT_RTPRIO, "");
+    print_rlimit("RT time limit", RLIMIT_RTTIME, " μs");
     
     printf("\n");
 }
