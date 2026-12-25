@@ -1,0 +1,141 @@
+// Unit tests for the kernel command line parsing in rt_demo.c.
+// The program is included as a whole, with its main() renamed out of the way.
+
+#define main rt_demo_main
+#include "rt_demo.c"
+#undef main
+
+static int failures = 0;
+
+static void expect_cpus(const char *what, const int *got, int got_count,
+                        const int *want, int want_count) {
+    int ok = (got_count == want_count);
+    for (int i = 0; ok && i < want_count; i++) {
+        if (got[i] != want[i]) ok = 0;
+    }
+    if (ok) {
+        printf("ok   %s\n", what);
+        return;
+    }
+    failures++;
+    printf("FAIL %s\n     got:", what);
+    for (int i = 0; i < got_count; i++) printf(" %d", got[i]);
+    printf("\n     want:");
+    for (int i = 0; i < want_count; i++) printf(" %d", want[i]);
+    printf("\n");
+}
+
+#define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+static void check_list(const char *list, const int *want, int want_count) {
+    int cpus[MAX_CPUS];
+    int count = -1;
+    char what[128];
+
+    snprintf(what, sizeof(what), "cpu list \"%.100s\"", list);
+    parse_cpu_list(list, cpus, &count);
+    expect_cpus(what, cpus, count, want, want_count);
+}
+
+static void test_cpu_lists(void) {
+    const int single[] = { 3 };
+    const int pair[] = { 14, 15 };
+    const int range[] = { 2, 3, 4, 5 };
+    const int mixed[] = { 0, 2, 3, 4, 9 };
+    const int stride[] = { 0, 1, 4, 5, 8, 9 };
+
+    check_list("3", single, COUNT(single));
+    check_list("14,15", pair, COUNT(pair));
+    check_list("14-15", pair, COUNT(pair));
+    check_list("14-15\n", NULL, 0);                     // callers strip the newline
+    check_list("2-5", range, COUNT(range));
+    check_list("0,2-4,9", mixed, COUNT(mixed));
+    check_list("managed_irq,domain,14,15", pair, COUNT(pair));
+    check_list("managed_irq,domain,2-5", range, COUNT(range));
+    check_list("nohz,domain,14-15", pair, COUNT(pair));
+    check_list("0-11:2/4", stride, COUNT(stride));
+    check_list("2,2-5,3", range, COUNT(range));         // duplicates collapse
+    check_list("", NULL, 0);
+    check_list("all", NULL, 0);
+    check_list("5-2", NULL, 0);                         // reversed range
+    check_list("1-", NULL, 0);
+    check_list("0-3:0/2", NULL, 0);                     // bad stride
+    check_list("99999999999999999999", NULL, 0);        // out of range
+    check_list("0-99999", NULL, 0);                     // beyond cpu_set_t
+
+    // A list longer than the table is cut at MAX_CPUS, not overrun.
+    int cpus[MAX_CPUS];
+    int count = 0;
+    parse_cpu_list("0-1000", cpus, &count);
+    if (count == MAX_CPUS && cpus[MAX_CPUS - 1] == MAX_CPUS - 1) {
+        printf("ok   cpu list \"0-1000\" capped at %d\n", MAX_CPUS);
+    } else {
+        failures++;
+        printf("FAIL cpu list \"0-1000\": count %d\n", count);
+    }
+}
+
+static void check_param(const char *cmdline, const char *name, const char *want) {
+    char *got = find_cmdline_param(cmdline, name);
+    int ok = (got == NULL && want == NULL) ||
+             (got != NULL && want != NULL && strcmp(got, want) == 0);
+
+    if (ok) {
+        printf("ok   %s in \"%.60s\"\n", name, cmdline);
+    } else {
+        failures++;
+        printf("FAIL %s in \"%s\": got \"%s\", want \"%s\"\n", name, cmdline,
+               got ? got : "(null)", want ? want : "(null)");
+    }
+    free(got);
+}
+
+static void test_params(void) {
+    check_param("ro quiet isolcpus=2-5 splash", "isolcpus", "2-5");
+    check_param("isolcpus=2-5 ro", "isolcpus", "2-5");
+    check_param("ro nohz_full=14,15", "nohz_full", "14,15");      // last parameter
+    check_param("ro nohz_full=14,15\n", "nohz_full", "14,15");    // as read from /proc
+    check_param("ro quiet", "isolcpus", NULL);
+    check_param("ro my_isolcpus=1 quiet", "isolcpus", NULL);      // not a whole name
+    check_param("ro isolcpus quiet", "isolcpus", NULL);           // no value
+    check_param("ro rcu_nocb_poll rcu_nocbs=3", "rcu_nocbs", "3");
+    check_param("", "isolcpus", NULL);
+}
+
+static void test_cmdline(void) {
+    // The command line from the README, with nohz_full as the last parameter
+    // and a CPU list longer than 64 characters.
+    const char *cmdline =
+        "BOOT_IMAGE=/boot/vmlinuz root=UUID=d1eec41d skew_tick=1 rcu_nocb_poll "
+        "rcu_nocbs=14,15 nohz=on kthread_cpus=14,15 "
+        "irqaffinity=0,1,2,3,4,5,6,7,8,9,10,11,12,13 "
+        "isolcpus=managed_irq,domain,14,15 quiet "
+        "nohz_full=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29";
+    const int pair[] = { 14, 15 };
+    int all30[30];
+    cpu_config_t config;
+
+    for (int i = 0; i < 30; i++) all30[i] = i;
+    memset(&config, 0, sizeof(config));
+    parse_rt_cmdline(cmdline, &config);
+    expect_cpus("cmdline: isolcpus", config.isolated_cpus, config.isolated_count, pair, 2);
+    expect_cpus("cmdline: rcu_nocbs", config.rcu_nocbs_cpus, config.rcu_nocbs_count, pair, 2);
+    expect_cpus("cmdline: nohz_full", config.nohz_full_cpus, config.nohz_full_count, all30, 30);
+
+    parse_rt_cmdline("ro quiet", &config);
+    expect_cpus("cmdline: nothing configured", config.isolated_cpus,
+                config.isolated_count + config.rcu_nocbs_count + config.nohz_full_count, NULL, 0);
+}
+
+int main(void) {
+    test_cpu_lists();
+    test_params();
+    test_cmdline();
+
+    if (failures) {
+        printf("%d test(s) failed\n", failures);
+        return 1;
+    }
+    printf("All tests passed\n");
+    return 0;
+}

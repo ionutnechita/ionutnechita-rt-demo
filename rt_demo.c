@@ -47,6 +47,8 @@ static int memory_locked = 0;
 
 // Function declarations
 void parse_cpu_list(const char* cpu_list, int* cpu_array, int* count);
+char* find_cmdline_param(const char* cmdline, const char* name);
+void parse_rt_cmdline(const char* cmdline, cpu_config_t* config);
 void detect_rt_cpu_config(void);
 long long timespec_to_ns(struct timespec *ts);
 int set_cpu_affinity(int cpu);
@@ -58,137 +60,175 @@ int create_thread(pthread_t *thread, void *(*start)(void *), void *arg);
 void calculate_statistics(void);
 void print_system_info(void);
 
-// Function to parse CPU lists from cmdline
+// Append a CPU to the list unless it is already there or the list is full
+static void add_cpu(int cpu, int* cpu_array, int* count) {
+    for (int i = 0; i < *count; i++) {
+        if (cpu_array[i] == cpu) return;
+    }
+    if (*count < MAX_CPUS) {
+        cpu_array[(*count)++] = cpu;
+    }
+}
+
+// Parse a kernel CPU list such as "2-5,8,10-15:2/4" into cpu_array.
+// Elements that are not CPU numbers - the isolcpus flags (managed_irq,
+// domain, nohz), "all", "N" - are skipped. CPU numbers are limited to what
+// a cpu_set_t can describe.
 void parse_cpu_list(const char* cpu_list, int* cpu_array, int* count) {
     if (!cpu_list || !cpu_array || !count) return;
     
     *count = 0;
-    char* list_copy = strdup(cpu_list);
-    char* token = strtok(list_copy, ",");
+    const char *p = cpu_list;
     
-    while (token && *count < MAX_CPUS) {
-        // Check if it's a range (e.g., 14-15)
-        if (strchr(token, '-')) {
-            int start, end;
-            if (sscanf(token, "%d-%d", &start, &end) == 2) {
-                for (int i = start; i <= end && *count < MAX_CPUS; i++) {
-                    cpu_array[(*count)++] = i;
+    while (*p) {
+        char *end;
+        
+        if (*p < '0' || *p > '9') {
+            // Not a number: skip this element
+            while (*p && *p != ',') p++;
+            if (*p == ',') p++;
+            continue;
+        }
+        
+        errno = 0;
+        long start = strtol(p, &end, 10);
+        long last = start;
+        long used = 1, group = 1;
+        int valid = (errno == 0);
+        
+        if (*end == '-') {
+            // Range (e.g., 14-15), optionally with a stride (0-15:2/4)
+            const char *q = end + 1;
+            errno = 0;
+            last = strtol(q, &end, 10);
+            if (end == q || errno != 0) valid = 0;
+            if (valid && *end == ':') {
+                q = end + 1;
+                used = strtol(q, &end, 10);
+                if (end == q || *end != '/') {
+                    valid = 0;
+                } else {
+                    q = end + 1;
+                    group = strtol(q, &end, 10);
+                    if (end == q) valid = 0;
                 }
-            }
-        } else {
-            // Single CPU
-            int cpu = atoi(token);
-            if (cpu >= 0) {
-                cpu_array[(*count)++] = cpu;
+                if (used <= 0 || group <= 0 || used > group) valid = 0;
             }
         }
-        token = strtok(NULL, ",");
+        if (*end != '\0' && *end != ',') valid = 0;
+        
+        if (valid && start <= last && last < CPU_SETSIZE) {
+            for (long cpu = start; cpu <= last; cpu++) {
+                if ((cpu - start) % group < used) {
+                    add_cpu((int)cpu, cpu_array, count);
+                }
+            }
+        }
+        
+        p = end;
+        while (*p && *p != ',') p++;
+        if (*p == ',') p++;
+    }
+}
+
+// Find the parameter "name=value" on a kernel command line and return a
+// copy of the value (to be freed by the caller), or NULL if it is absent.
+// The name has to match a whole parameter, not the tail of another one.
+char* find_cmdline_param(const char* cmdline, const char* name) {
+    size_t name_len = strlen(name);
+    const char *p = cmdline;
+    
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+        const char *token = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+        size_t token_len = (size_t)(p - token);
+        
+        if (token_len > name_len && token[name_len] == '=' &&
+            strncmp(token, name, name_len) == 0) {
+            return strndup(token + name_len + 1, token_len - name_len - 1);
+        }
     }
     
-    free(list_copy);
+    return NULL;
+}
+
+// Fill in the CPU lists of config from a kernel command line
+void parse_rt_cmdline(const char* cmdline, cpu_config_t* config) {
+    const struct {
+        const char *name;
+        int *cpus;
+        int *count;
+    } params[] = {
+        { "isolcpus",  config->isolated_cpus,  &config->isolated_count },
+        { "rcu_nocbs", config->rcu_nocbs_cpus, &config->rcu_nocbs_count },
+        { "nohz_full", config->nohz_full_cpus, &config->nohz_full_count },
+    };
+    
+    for (size_t i = 0; i < sizeof(params) / sizeof(params[0]); i++) {
+        *params[i].count = 0;
+        char *value = find_cmdline_param(cmdline, params[i].name);
+        if (value) {
+            parse_cpu_list(value, params[i].cpus, params[i].count);
+            free(value);
+        }
+    }
+}
+
+static int cpu_in_list(int cpu, const int* cpu_array, int count) {
+    for (int i = 0; i < count; i++) {
+        if (cpu_array[i] == cpu) return 1;
+    }
+    return 0;
+}
+
+static void print_cpu_list(const char* label, const int* cpu_array, int count) {
+    if (count == 0) return;
+    
+    printf("%s: ", label);
+    for (int i = 0; i < count; i++) {
+        printf("%d%s", cpu_array[i], (i < count - 1) ? "," : "");
+    }
+    printf(" (total: %d)\n", count);
 }
 
 // Function to detect RT CPU configuration
 void detect_rt_cpu_config() {
     FILE *fp;
-    char buffer[1024];
-    char *pos;
+    char *cmdline = NULL;
+    size_t cmdline_size = 0;
     
-    cpu_config.total_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    cpu_config.total_cpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
     
     printf("=== RT CPU CONFIGURATION ===\n");
     
     // Read /proc/cmdline for RT parameters
     fp = fopen("/proc/cmdline", "r");
     if (fp) {
-        if (fgets(buffer, sizeof(buffer), fp)) {
-            printf("Kernel cmdline: %s\n", buffer);
+        if (getline(&cmdline, &cmdline_size, fp) > 0) {
+            cmdline[strcspn(cmdline, "\n")] = '\0';
+            printf("Kernel cmdline: %s\n\n", cmdline);
             
-            // Detect isolcpus
-            pos = strstr(buffer, "isolcpus=");
-            if (pos) {
-                char *isolcpus_start = strchr(pos, '=') + 1;
-                char *isolcpus_end = strchr(isolcpus_start, ' ');
-                if (isolcpus_end) *isolcpus_end = '\0';
-                
-                // Skip prefixes (managed_irq,domain,)
-                char *cpu_list = isolcpus_start;
-                while (*cpu_list && (*cpu_list < '0' || *cpu_list > '9')) {
-                    if (*cpu_list == ',') {
-                        cpu_list++;
-                        // Check if next character is a digit
-                        if (*cpu_list >= '0' && *cpu_list <= '9') break;
-                    } else {
-                        cpu_list++;
-                    }
-                }
-                
-                parse_cpu_list(cpu_list, cpu_config.isolated_cpus, &cpu_config.isolated_count);
-                printf("Isolated CPUs (isolcpus): ");
-                for (int i = 0; i < cpu_config.isolated_count; i++) {
-                    printf("%d%s", cpu_config.isolated_cpus[i], 
-                           (i < cpu_config.isolated_count - 1) ? "," : "");
-                }
-                printf(" (total: %d)\n", cpu_config.isolated_count);
-            }
-            
-            // Reset buffer for next search
-            fseek(fp, 0, SEEK_SET);
-            fgets(buffer, sizeof(buffer), fp);
-            
-            // Detect rcu_nocbs
-            pos = strstr(buffer, "rcu_nocbs=");
-            if (pos) {
-                char *rcu_start = strchr(pos, '=') + 1;
-                char *rcu_end = strchr(rcu_start, ' ');
-                if (rcu_end) {
-                    size_t len = rcu_end - rcu_start;
-                    char rcu_list[64];
-                    strncpy(rcu_list, rcu_start, len);
-                    rcu_list[len] = '\0';
-                    
-                    parse_cpu_list(rcu_list, cpu_config.rcu_nocbs_cpus, &cpu_config.rcu_nocbs_count);
-                    printf("RCU no-callbacks CPUs: ");
-                    for (int i = 0; i < cpu_config.rcu_nocbs_count; i++) {
-                        printf("%d%s", cpu_config.rcu_nocbs_cpus[i],
-                               (i < cpu_config.rcu_nocbs_count - 1) ? "," : "");
-                    }
-                    printf(" (total: %d)\n", cpu_config.rcu_nocbs_count);
-                }
-            }
-            
-            // Reset buffer for next search
-            fseek(fp, 0, SEEK_SET);
-            fgets(buffer, sizeof(buffer), fp);
-            
-            // Detect nohz_full
-            pos = strstr(buffer, "nohz_full=");
-            if (pos) {
-                char *nohz_start = strchr(pos, '=') + 1;
-                char *nohz_end = strchr(nohz_start, ' ');
-                if (nohz_end) {
-                    size_t len = nohz_end - nohz_start;
-                    char nohz_list[64];
-                    strncpy(nohz_list, nohz_start, len);
-                    nohz_list[len] = '\0';
-                    
-                    parse_cpu_list(nohz_list, cpu_config.nohz_full_cpus, &cpu_config.nohz_full_count);
-                    printf("NO_HZ full CPUs: ");
-                    for (int i = 0; i < cpu_config.nohz_full_count; i++) {
-                        printf("%d%s", cpu_config.nohz_full_cpus[i],
-                               (i < cpu_config.nohz_full_count - 1) ? "," : "");
-                    }
-                    printf(" (total: %d)\n", cpu_config.nohz_full_count);
-                }
-            }
+            parse_rt_cmdline(cmdline, &cpu_config);
+            print_cpu_list("Isolated CPUs (isolcpus)", cpu_config.isolated_cpus,
+                           cpu_config.isolated_count);
+            print_cpu_list("RCU no-callbacks CPUs", cpu_config.rcu_nocbs_cpus,
+                           cpu_config.rcu_nocbs_count);
+            print_cpu_list("NO_HZ full CPUs", cpu_config.nohz_full_cpus,
+                           cpu_config.nohz_full_count);
         }
+        free(cmdline);
         fclose(fp);
+    } else {
+        perror("/proc/cmdline");
     }
     
     // Determine best CPU for RT
     if (cpu_config.isolated_count > 0) {
-        printf("\nRecommended for RT: CPU %d (isolated + nocb + nohz)\n", 
-               cpu_config.isolated_cpus[0]);
+        int cpu = cpu_config.isolated_cpus[0];
+        printf("\nRecommended for RT: CPU %d (isolated%s%s)\n", cpu,
+               cpu_in_list(cpu, cpu_config.rcu_nocbs_cpus, cpu_config.rcu_nocbs_count) ? " + nocb" : "",
+               cpu_in_list(cpu, cpu_config.nohz_full_cpus, cpu_config.nohz_full_count) ? " + nohz" : "");
     } else if (cpu_config.rcu_nocbs_count > 0) {
         printf("\nRecommended for RT: CPU %d (nocb)\n", 
                cpu_config.rcu_nocbs_cpus[0]);

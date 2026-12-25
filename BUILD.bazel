@@ -1,4 +1,6 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -148,6 +150,29 @@ sh_test(
     name = "rt_demo_basic_test",
     srcs = ["test_basic.sh"],
     data = [":rt_demo"],
+    size = "small",
+)
+
+# The program source as an includable file, for the unit test below
+cc_library(
+    name = "rt_demo_source",
+    textual_hdrs = ["rt_demo.c"],
+)
+
+# Unit tests for the kernel command line parsing (no root required)
+cc_test(
+    name = "cpu_list_test",
+    srcs = ["test_cpu_list.c"],
+    copts = [
+        "-Wall",
+        "-Wextra",
+        "-std=gnu99",
+    ],
+    linkopts = [
+        "-lpthread",
+        "-lrt",
+    ],
+    deps = [":rt_demo_source"],
     size = "small",
 )
 
