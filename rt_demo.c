@@ -261,7 +261,12 @@ long long timespec_to_ns(struct timespec *ts) {
 int set_cpu_affinity(int cpu) {
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
-    CPU_SET(cpu, &cpuset);
+    if (cpu < 0 || cpu >= CPU_SETSIZE) {
+        errno = EINVAL;
+        perror("sched_setaffinity");
+        return -1;
+    }
+    CPU_SET((size_t)cpu, &cpuset);
     
     if (sched_setaffinity(0, sizeof(cpuset), &cpuset) == -1) {
         perror("sched_setaffinity");
@@ -285,7 +290,7 @@ void* load_thread(void* arg) {
     int usable_cpus = 0;
     for (int cpu = 0; cpu < cpu_config.total_cpus && cpu < CPU_SETSIZE; cpu++) {
         if (!cpu_in_list(cpu, cpu_config.isolated_cpus, cpu_config.isolated_count)) {
-            CPU_SET(cpu, &cpuset);
+            CPU_SET((size_t)cpu, &cpuset);
             usable_cpus++;
         }
     }
@@ -461,6 +466,12 @@ int create_thread(pthread_t *thread, void *(*start)(void *), void *arg) {
     return err;
 }
 
+static int compare_latency(const void* a, const void* b) {
+    long long x = *(const long long*)a;
+    long long y = *(const long long*)b;
+    return (x > y) - (x < y);
+}
+
 // Calculate statistics
 void calculate_statistics() {
     if (stats.sample_count == 0) {
@@ -469,15 +480,8 @@ void calculate_statistics() {
     }
     
     // Sort samples to calculate percentiles
-    for (int i = 0; i < stats.sample_count - 1; i++) {
-        for (int j = i + 1; j < stats.sample_count; j++) {
-            if (stats.latency_samples[i] > stats.latency_samples[j]) {
-                long long temp = stats.latency_samples[i];
-                stats.latency_samples[i] = stats.latency_samples[j];
-                stats.latency_samples[j] = temp;
-            }
-        }
-    }
+    qsort(stats.latency_samples, (size_t)stats.sample_count,
+          sizeof(stats.latency_samples[0]), compare_latency);
     
     long long avg = stats.total_latency / stats.sample_count;
     long long p95 = stats.latency_samples[(int)(stats.sample_count * 0.95)];
@@ -487,11 +491,11 @@ void calculate_statistics() {
     printf("Samples collected: %d\n", stats.sample_count);
     printf("Scheduling: %s\n", stats.rt_scheduled ? "SCHED_RR, priority 99"
                                                   : "SCHED_OTHER (no real-time priority)");
-    printf("Minimum latency: %lld ns (%.2f μs)\n", stats.min_latency, stats.min_latency / 1000.0);
-    printf("Average latency: %lld ns (%.2f μs)\n", avg, avg / 1000.0);
-    printf("Maximum latency: %lld ns (%.2f μs)\n", stats.max_latency, stats.max_latency / 1000.0);
-    printf("95th percentile: %lld ns (%.2f μs)\n", p95, p95 / 1000.0);
-    printf("99th percentile: %lld ns (%.2f μs)\n", p99, p99 / 1000.0);
+    printf("Minimum latency: %lld ns (%.2f μs)\n", stats.min_latency, (double)stats.min_latency / 1000.0);
+    printf("Average latency: %lld ns (%.2f μs)\n", avg, (double)avg / 1000.0);
+    printf("Maximum latency: %lld ns (%.2f μs)\n", stats.max_latency, (double)stats.max_latency / 1000.0);
+    printf("95th percentile: %lld ns (%.2f μs)\n", p95, (double)p95 / 1000.0);
+    printf("99th percentile: %lld ns (%.2f μs)\n", p99, (double)p99 / 1000.0);
     
     // Performance classification
     if (stats.max_latency < 100000) { // < 100μs
