@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, devel]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  make:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make CFLAGS="-Wall -Wextra -Werror -O2 -std=gnu99"
+      - name: Unprivileged tests
+        run: make check
+
+  bazel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Bazelisk
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/bazel" \
+            https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
+          chmod +x "$RUNNER_TEMP/bazel"
+      - name: Build and test
+        run: |
+          "$RUNNER_TEMP/bazel" build //:rt_demo
+          "$RUNNER_TEMP/bazel" test //:cpu_list_test //:rt_demo_basic_test
