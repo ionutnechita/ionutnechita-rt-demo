@@ -19,6 +19,7 @@
 #define MAX_SAMPLES 10000
 #define LOAD_THREADS 4
 #define MAX_CPUS 256
+#define MAX_DURATION 86400
 
 typedef struct {
     long long latency_samples[MAX_SAMPLES];
@@ -597,14 +598,45 @@ void print_system_info() {
     printf("\n");
 }
 
+static void print_usage(FILE* out, const char* program) {
+    fprintf(out, "Usage: %s [DURATION]\n", program);
+    fprintf(out, "\n");
+    fprintf(out, "Measure wake-up latency of a 1 ms periodic real-time thread while\n");
+    fprintf(out, "%d load threads keep the other CPUs busy.\n", LOAD_THREADS);
+    fprintf(out, "\n");
+    fprintf(out, "  DURATION    seconds to run, 1-%d (default: 10). The run also ends\n", MAX_DURATION);
+    fprintf(out, "              once %d samples are collected (about 10 seconds).\n", MAX_SAMPLES);
+    fprintf(out, "  -h, --help  show this help\n");
+    fprintf(out, "\n");
+    fprintf(out, "Run as root for real-time priority and locked memory.\n");
+}
+
 int main(int argc, char *argv[]) {
     pthread_t rt_thread_id;
     int thread_ids[LOAD_THREADS];
     int duration = 10; // seconds
     
-    if (argc > 1) {
-        duration = atoi(argv[1]);
-        if (duration <= 0) duration = 10;
+    if (argc > 2) {
+        print_usage(stderr, argv[0]);
+        return 2;
+    }
+    if (argc == 2) {
+        if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
+            print_usage(stdout, argv[0]);
+            return 0;
+        }
+        
+        char *end;
+        errno = 0;
+        long value = strtol(argv[1], &end, 10);
+        if (errno != 0 || end == argv[1] || *end != '\0' ||
+            value < 1 || value > MAX_DURATION) {
+            fprintf(stderr, "%s: invalid duration '%s' (expected 1-%d seconds)\n",
+                    argv[0], argv[1], MAX_DURATION);
+            print_usage(stderr, argv[0]);
+            return 2;
+        }
+        duration = (int)value;
     }
     
     printf("=== PREEMPT_RT KERNEL DEMO ===\n");
