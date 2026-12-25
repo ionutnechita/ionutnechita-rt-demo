@@ -206,7 +206,7 @@ static void print_cpu_list(const char* label, const int* cpu_array, int count) {
 }
 
 // Function to detect RT CPU configuration
-void detect_rt_cpu_config() {
+void detect_rt_cpu_config(void) {
     FILE *fp;
     char *cmdline = NULL;
     size_t cmdline_size = 0;
@@ -425,7 +425,7 @@ void signal_handler(int sig) {
 }
 
 // Setup for real-time execution
-int setup_rt_environment() {
+int setup_rt_environment(void) {
     struct rlimit rlim;
     
     // Raise the limit for locked memory first: mlockall() is checked against it
@@ -473,7 +473,7 @@ static int compare_latency(const void* a, const void* b) {
 }
 
 // Calculate statistics
-void calculate_statistics() {
+void calculate_statistics(void) {
     if (stats.sample_count == 0) {
         printf("No samples collected\n");
         return;
@@ -529,7 +529,7 @@ static void print_rlimit(const char* label, int resource, const char* unit) {
     }
 }
 
-void print_system_info() {
+void print_system_info(void) {
     FILE *fp;
     char *line = NULL;
     size_t line_size = 0;
