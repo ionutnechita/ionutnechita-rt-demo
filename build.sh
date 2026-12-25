@@ -151,6 +151,19 @@ build_target() {
     fi
 }
 
+# Whether the compiler can link a program with the given sanitizer, that is,
+# whether the sanitizer's runtime library is installed
+sanitizer_available() {
+    local sanitizer=$1
+    local probe status=0
+    
+    probe=$(mktemp)
+    echo 'int main(void) { return 0; }' |
+        "${CC:-gcc}" "-fsanitize=$sanitizer" -x c - -o "$probe" > /dev/null 2>&1 || status=1
+    rm -f "$probe"
+    return $status
+}
+
 # Copy the built binary next to the test scripts, which expect ./rt_demo
 stage_binary() {
     install -m 755 ./bazel-bin/rt_demo ./rt_demo
@@ -245,10 +258,19 @@ case $TARGET in
         build_target "rt_demo_release" "release"
         build_target "rt_demo_profile" "$CONFIG"
         # The sanitizer variants need the compiler's sanitizer runtimes
-        # (libasan, libtsan), which are often not installed.
+        # (libasan, libtsan), which are often not installed. Skip a variant
+        # only for that reason: any other build failure is a real one.
         for variant in asan tsan; do
-            build_target "rt_demo_$variant" "$variant" ||
-                echo -e "${YELLOW}Skipping rt_demo_$variant (is lib$variant installed?)${NC}"
+            case $variant in
+                asan) sanitizer=address ;;
+                tsan) sanitizer=thread ;;
+            esac
+            if sanitizer_available "$sanitizer"; then
+                build_target "rt_demo_$variant" "$variant"
+            else
+                echo -e "${YELLOW}Skipping rt_demo_$variant: ${CC:-gcc} cannot link with" \
+                    "-fsanitize=$sanitizer (lib$variant is not installed)${NC}"
+            fi
         done
         ;;
     test)

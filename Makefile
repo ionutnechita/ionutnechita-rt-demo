@@ -19,6 +19,7 @@ $(UNIT_TEST): $(UNIT_TEST).c $(SOURCE)
 check: $(TARGET) $(UNIT_TEST)
 	./$(UNIT_TEST)
 	./test_basic.sh
+	./test_build_sh.sh
 
 clean:
 	rm -f $(TARGET) $(UNIT_TEST)

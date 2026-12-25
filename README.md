@@ -22,7 +22,7 @@ A comprehensive application to demonstrate and benchmark PREEMPT_RT kernel capab
 
 ```bash
 make          # builds ./rt_demo
-make check    # unit tests + test_basic.sh, no root required
+make check    # unit tests, test_basic.sh and test_build_sh.sh; no root required
 make clean
 ```
 
@@ -162,8 +162,9 @@ OPTIONS:
 TARGETS:
   rt_demo              Standard build (default)
   rt_demo_debug, rt_demo_release, rt_demo_profile, rt_demo_asan, rt_demo_tsan
-  all                  Build all variants (sanitizer variants are skipped
-                       if their runtime libraries are missing)
+  all                  Build all variants (a sanitizer variant is skipped
+                       if its runtime library is missing; any other build
+                       failure fails the run)
   test                 Run tests (asks: basic, full, or both)
   test-basic           Run basic tests only (no root required)
   test-full            Run full RT tests only (uses sudo)
@@ -377,6 +378,7 @@ rt_demo/
 ├── .bazelrc               # Bazel configuration options
 ├── build.sh               # Build automation script
 ├── test_basic.sh          # Tests that need no root
+├── test_build_sh.sh       # Test of build.sh, with stand-ins for Bazel and gcc
 ├── test_rt_demo.sh        # Full test suite (run as root)
 ├── test_cpu_list.c        # Unit tests for the kernel cmdline parsing
 ├── rt_demo.c              # Main application source
