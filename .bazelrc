@@ -74,27 +74,16 @@ test --test_verbose_timeout_warnings
 test:perf --test_arg=--benchmark_format=json
 test:perf --test_timeout=300
 
-# Static analysis
-build:static-analysis --aspects=@rules_cc//cc:find_cc_toolchain.bzl%find_cpp_toolchain
-build:static-analysis --output_groups=compilation_outputs
-
 # Remote caching (uncomment and configure if using remote cache)
 # build --remote_cache=grpc://localhost:9092
 # build --remote_timeout=60
 
-# Local resources (updated syntax for Bazel 8.x)
+# Local resources
 build --local_resources=memory=HOST_RAM*0.75
 build --local_resources=cpu=HOST_CPUS*0.75
 
-# Verbose failures
+# Verbose failures (build.sh --verbose adds --sandbox_debug)
 build --verbose_failures
-build --sandbox_debug
 
 # Color output
 common --color=yes
-
-# Show test errors
-test --test_output=errors
-
-# Platform mappings
-build --incompatible_enable_cc_toolchain_resolution
