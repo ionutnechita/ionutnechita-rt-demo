@@ -26,6 +26,7 @@ typedef struct {
     long long min_latency;
     long long total_latency;
     int running;
+    int rt_scheduled;   // 1 if the measurement ran with a real-time policy
 } rt_stats_t;
 
 typedef struct {
@@ -42,6 +43,7 @@ static rt_stats_t stats = {0};
 static pthread_t load_threads[LOAD_THREADS];
 static volatile int should_exit = 0;
 static cpu_config_t cpu_config = {0};
+static int memory_locked = 0;
 
 // Function declarations
 void parse_cpu_list(const char* cpu_list, int* cpu_array, int* count);
@@ -52,6 +54,7 @@ void* load_thread(void* arg);
 void* rt_thread(void* arg);
 void signal_handler(int sig);
 int setup_rt_environment(void);
+int create_thread(pthread_t *thread, void *(*start)(void *), void *arg);
 void calculate_statistics(void);
 void print_system_info(void);
 
@@ -291,14 +294,21 @@ void* rt_thread(void* arg) {
         printf("Warning: Could not pin RT thread to CPU %d\n", rt_cpu);
     }
     
-    // Set real-time priority
+    // Set real-time priority. Without the privilege to do so, keep going
+    // under the normal scheduler: the numbers are then not real-time
+    // latencies, but the rest of the program can still be exercised.
     param.sched_priority = priority;
     if (sched_setscheduler(0, SCHED_RR, &param) == -1) {
         perror("sched_setscheduler");
-        return NULL;
+        printf("Warning: Could not get real-time priority; measuring under the normal\n");
+        printf("         scheduler (SCHED_OTHER). Run as root, or raise the rtprio limit\n");
+        printf("         (ulimit -r), for real-time results.\n");
+        stats.rt_scheduled = 0;
+        printf("RT thread started without real-time priority on CPU %d\n", rt_cpu);
+    } else {
+        stats.rt_scheduled = 1;
+        printf("RT thread started with priority %d on CPU %d\n", priority, rt_cpu);
     }
-    
-    printf("RT thread started with priority %d on CPU %d\n", priority, rt_cpu);
     
     // Sleep period: 1ms
     sleep_time.tv_sec = 0;
@@ -357,13 +367,7 @@ void signal_handler(int sig) {
 int setup_rt_environment() {
     struct rlimit rlim;
     
-    // Lock memory to avoid page faults
-    if (mlockall(MCL_CURRENT | MCL_FUTURE) == -1) {
-        perror("mlockall");
-        printf("Warning: Could not lock memory\n");
-    }
-    
-    // Set limit for locked memory
+    // Raise the limit for locked memory first: mlockall() is checked against it
     rlim.rlim_cur = RLIM_INFINITY;
     rlim.rlim_max = RLIM_INFINITY;
     if (setrlimit(RLIMIT_MEMLOCK, &rlim) == -1) {
@@ -371,7 +375,34 @@ int setup_rt_environment() {
         printf("Warning: Could not set memory lock limit\n");
     }
     
+    // Lock memory to avoid page faults
+    if (mlockall(MCL_CURRENT | MCL_FUTURE) == -1) {
+        perror("mlockall");
+        printf("Warning: Could not lock memory\n");
+    } else {
+        memory_locked = 1;
+    }
+    
     return 0;
+}
+
+// Create a thread, giving up the memory lock if that is what prevents it.
+// With MCL_FUTURE every new thread stack is locked and counted against
+// RLIMIT_MEMLOCK; when the limit could not be raised (no root), the stack
+// does not fit and pthread_create() fails with EAGAIN.
+// Returns 0 or an errno value, like pthread_create().
+int create_thread(pthread_t *thread, void *(*start)(void *), void *arg) {
+    int err = pthread_create(thread, NULL, start, arg);
+    
+    if (err == EAGAIN && memory_locked) {
+        munlockall();
+        memory_locked = 0;
+        printf("Warning: Memory lock limit too low for the thread stacks; "
+               "continuing without locked memory\n");
+        err = pthread_create(thread, NULL, start, arg);
+    }
+    
+    return err;
 }
 
 // Calculate statistics
@@ -398,6 +429,8 @@ void calculate_statistics() {
     
     printf("\n=== LATENCY STATISTICS ===\n");
     printf("Samples collected: %d\n", stats.sample_count);
+    printf("Scheduling: %s\n", stats.rt_scheduled ? "SCHED_RR, priority 99"
+                                                  : "SCHED_OTHER (no real-time priority)");
     printf("Minimum latency: %lld ns (%.2f μs)\n", stats.min_latency, stats.min_latency / 1000.0);
     printf("Average latency: %lld ns (%.2f μs)\n", avg, avg / 1000.0);
     printf("Maximum latency: %lld ns (%.2f μs)\n", stats.max_latency, stats.max_latency / 1000.0);
@@ -411,6 +444,9 @@ void calculate_statistics() {
         printf("Performance: GOOD for real-time\n");
     } else {
         printf("Performance: POOR for real-time\n");
+    }
+    if (!stats.rt_scheduled) {
+        printf("Note: measured without real-time priority; these are not real-time latencies\n");
     }
 }
 
@@ -548,16 +584,18 @@ int main(int argc, char *argv[]) {
     printf("Starting %d load threads...\n", LOAD_THREADS);
     for (int i = 0; i < LOAD_THREADS; i++) {
         thread_ids[i] = i;
-        if (pthread_create(&load_threads[i], NULL, load_thread, &thread_ids[i]) != 0) {
-            perror("pthread_create load_thread");
+        int err = create_thread(&load_threads[i], load_thread, &thread_ids[i]);
+        if (err != 0) {
+            fprintf(stderr, "pthread_create load_thread: %s\n", strerror(err));
             return 1;
         }
     }
     
     // Start real-time thread
     printf("Starting RT measurement thread...\n\n");
-    if (pthread_create(&rt_thread_id, NULL, rt_thread, NULL) != 0) {
-        perror("pthread_create rt_thread");
+    int err = create_thread(&rt_thread_id, rt_thread, NULL);
+    if (err != 0) {
+        fprintf(stderr, "pthread_create rt_thread: %s\n", strerror(err));
         return 1;
     }
     
