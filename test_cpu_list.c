@@ -69,6 +69,7 @@ static void test_cpu_lists(void) {
     const int all8[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
     const int even8[] = { 0, 2, 4, 6 };
     const int ends[] = { 0, 7 };
+    const int single0[] = { 0 };
 
     last_cpu_override = 7;
     check_list("2-N", from2, COUNT(from2));
@@ -87,13 +88,27 @@ static void test_cpu_lists(void) {
     check_list("allx", NULL, 0);
     check_list("9-N", NULL, 0);                         // starts after the last CPU
     check_list("3:1/2", NULL, 0);                       // a stride needs a range
+    // Leading zeros are allowed and the number stays decimal, as in the
+    // kernel: "010" is CPU 10, not 8.
+    const int ten[] = { 10 };
+    check_list("02-05", range, COUNT(range));
+    check_list("010", ten, COUNT(ten));
+    check_list("0-011:02/04", stride, COUNT(stride));
+    // White space is not skipped anywhere. The kernel's parser skips it
+    // around an element (" 2-5", as in the sysfs files that end in a
+    // newline), but a list gets here only as the value of a parameter of
+    // /proc/cmdline, which find_cmdline_param() cuts at white space: there
+    // is none to skip.
+    check_list(" 2-5", NULL, 0);
+    check_list("\t2-5", NULL, 0);
+    check_list("2-5 ", NULL, 0);
+    check_list("0, 7", single0, COUNT(single0));
     // Numbers are digits only: no sign and no white space in front of
     // them, which strtol() would accept and the kernel does not
     check_list("2- 5", NULL, 0);
     check_list("2--5", NULL, 0);
     check_list("2-+5", NULL, 0);
     check_list("+2-5", NULL, 0);
-    check_list(" 2-5", NULL, 0);
     check_list("-5", NULL, 0);
     check_list("2-0x5", NULL, 0);
     check_list("0-7:+1/2", NULL, 0);
