@@ -231,7 +231,67 @@ static void test_sample_capacity(void) {
     check_capacity(MAX_DURATION, (MAX_BUFFER_SECONDS + 1) * 1000);
 }
 
+static void check_ns(const char *what, long long got, long long want) {
+    if (got == want) {
+        printf("ok   %s\n", what);
+    } else {
+        failures++;
+        printf("FAIL %s: got %lld, want %lld\n", what, got, want);
+    }
+}
+
+static void check_add(const char *what, time_t sec, long nsec, long long add,
+                      time_t want_sec, long want_nsec) {
+    struct timespec ts = { sec, nsec };
+
+    timespec_add_ns(&ts, add);
+    if (ts.tv_sec == want_sec && ts.tv_nsec == want_nsec) {
+        printf("ok   %s\n", what);
+    } else {
+        failures++;
+        printf("FAIL %s: got %lld.%09ld, want %lld.%09ld\n", what,
+               (long long)ts.tv_sec, ts.tv_nsec, (long long)want_sec, want_nsec);
+    }
+}
+
+// The measurement loop keeps an absolute wake-up time and advances it by
+// one period per sample: the result has to stay normalised (0 <= tv_nsec <
+// one second) and differences have to be right across second boundaries.
+static void test_timespec(void) {
+    check_add("add within a second", 5, 1000, 1000000, 5, 1001000);
+    check_add("add up to a second boundary", 5, 999000000, 1000000, 6, 0);
+    check_add("add across a second boundary", 5, 999500000, 1000000, 6, 500000);
+    check_add("add more than a second", 5, 600000000, 2500000000LL, 8, 100000000);
+    check_add("add nothing", 5, 999999999, 0, 5, 999999999);
+    check_add("add at a large uptime", 4000000000LL, 999999999, 1, 4000000001LL, 0);
+
+    struct timespec a = { 10, 100 }, b = { 9, 999999900 }, c = { 12, 50 };
+    check_ns("difference across a second boundary", timespec_diff_ns(&a, &b), 200);
+    check_ns("negative difference", timespec_diff_ns(&b, &a), -200);
+    check_ns("difference of equal times", timespec_diff_ns(&a, &a), 0);
+    check_ns("difference of more than a second", timespec_diff_ns(&c, &b), 2000000150LL);
+
+    // A thousand 1 ms periods are exactly one second, with no drift
+    struct timespec next = { 7, 123456789 };
+    for (int i = 0; i < 1000; i++) timespec_add_ns(&next, PERIOD_NS);
+    struct timespec first = { 7, 123456789 };
+    check_ns("1000 periods", timespec_diff_ns(&next, &first), NSEC_PER_SEC);
+
+    // After a wake-up that came late by several periods the next wake-up
+    // time is the first period boundary still in the future
+    struct timespec wake = { 3, 999000000 }, now = { 4, 2500000 };
+    check_ns("periods missed", next_period(&wake, &now), 3);
+    check_ns("next wake-up after a long delay", timespec_diff_ns(&wake, &now), 500000);
+    struct timespec wake2 = { 3, 0 }, now2 = { 3, 400000 };
+    check_ns("no period missed", next_period(&wake2, &now2), 0);
+    check_ns("next wake-up after a short delay", timespec_diff_ns(&wake2, &now2), 600000);
+    struct timespec wake3 = { 3, 0 }, now3 = { 3, 1000000 };
+    check_ns("woken exactly one period late", next_period(&wake3, &now3), 1);
+    check_ns("next wake-up is a full period away", timespec_diff_ns(&wake3, &now3), 1000000);
+}
+
 int main(void) {
+    test_timespec();
     test_sample_capacity();
     test_cpu_lists();
     test_last_cpu();

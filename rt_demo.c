@@ -23,6 +23,7 @@
 
 #define NSEC_PER_SEC 1000000000L
 #define SAMPLES_PER_SEC 1000        // the measurement thread wakes up every 1 ms
+#define PERIOD_NS (NSEC_PER_SEC / SAMPLES_PER_SEC)
 #define MAX_BUFFER_SECONDS 3600     // longest run that is recorded in full
 #define LOAD_THREADS 4
 #define MAX_CPUS 256
@@ -68,6 +69,9 @@ char* find_cmdline_param(const char* cmdline, const char* name);
 void parse_rt_cmdline(const char* cmdline, cpu_config_t* config);
 void detect_rt_cpu_config(void);
 long long timespec_to_ns(struct timespec *ts);
+void timespec_add_ns(struct timespec *ts, long long ns);
+long long timespec_diff_ns(const struct timespec *a, const struct timespec *b);
+long long next_period(struct timespec *wake, const struct timespec *now);
 int set_cpu_affinity(int cpu);
 void* load_thread(void* arg);
 void* rt_thread(void* arg);
@@ -337,6 +341,36 @@ long long timespec_to_ns(struct timespec *ts) {
     return (long long)ts->tv_sec * NSEC_PER_SEC + ts->tv_nsec;
 }
 
+// Move ts forward by ns (not negative), keeping tv_nsec below one second
+void timespec_add_ns(struct timespec *ts, long long ns) {
+    long long nsec = ts->tv_nsec + ns % NSEC_PER_SEC;
+    
+    ts->tv_sec += (time_t)(ns / NSEC_PER_SEC);
+    if (nsec >= NSEC_PER_SEC) {
+        nsec -= NSEC_PER_SEC;
+        ts->tv_sec++;
+    }
+    ts->tv_nsec = (long)nsec;
+}
+
+// a - b in nanoseconds
+long long timespec_diff_ns(const struct timespec *a, const struct timespec *b) {
+    return (long long)(a->tv_sec - b->tv_sec) * NSEC_PER_SEC +
+           (a->tv_nsec - b->tv_nsec);
+}
+
+// Move the wake-up time on to the next period. If the thread woke up (at
+// "now") so late that whole periods have already passed, those are skipped:
+// one long delay is one sample, not a burst of late ones. Returns the number
+// of periods skipped.
+long long next_period(struct timespec *wake, const struct timespec *now) {
+    long long late = timespec_diff_ns(now, wake);
+    long long missed = late > 0 ? late / PERIOD_NS : 0;
+    
+    timespec_add_ns(wake, (missed + 1) * PERIOD_NS);
+    return missed;
+}
+
 // Function to set CPU affinity
 int set_cpu_affinity(int cpu) {
     cpu_set_t cpuset;
@@ -407,8 +441,8 @@ void* load_thread(void* arg) {
 // Real-time thread for latency measurement
 void* rt_thread(void* arg) {
     (void)arg; // avoid unused parameter warning
-    struct timespec start, end, sleep_time;
-    long long expected_wake, actual_wake, latency;
+    struct timespec next_wake, now;
+    long long latency;
     int priority = 99;
     struct sched_param param;
     int rt_cpu = -1;
@@ -448,45 +482,50 @@ void* rt_thread(void* arg) {
         printf("RT thread started with priority %d on CPU %d\n", priority, rt_cpu);
     }
     
-    // Sleep period: 1ms
-    sleep_time.tv_sec = 0;
-    sleep_time.tv_nsec = NSEC_PER_SEC / SAMPLES_PER_SEC;
-    
     stats.min_latency = LLONG_MAX;
     stats.max_latency = 0;
     
+    // Wake up at fixed points in time, one period apart, and measure how
+    // long after each of them the thread is running again. Sleeping until an
+    // absolute time keeps the period exact: the time the loop itself takes,
+    // and the latency of earlier wake-ups, do not push the later ones back.
+    clock_gettime(CLOCK_MONOTONIC, &next_wake);
+    timespec_add_ns(&next_wake, PERIOD_NS);
+    
     while (!flag_is_set(&should_exit) && stats.sample_count < stats.sample_capacity) {
-        clock_gettime(CLOCK_MONOTONIC, &start);
-        expected_wake = timespec_to_ns(&start) + timespec_to_ns(&sleep_time);
-        
-        // Precise sleep
-        nanosleep(&sleep_time, NULL);
-        
-        clock_gettime(CLOCK_MONOTONIC, &end);
-        actual_wake = timespec_to_ns(&end);
-        
-        latency = actual_wake - expected_wake;
-        
-        // Store only positive latencies (delays)
-        if (latency > 0) {
-            stats.latency_samples[stats.sample_count] = latency;
-            stats.total_latency += latency;
-            
-            if (latency > stats.max_latency) {
-                stats.max_latency = latency;
-            }
-            if (latency < stats.min_latency) {
-                stats.min_latency = latency;
-            }
-            
-            stats.sample_count++;
-            
-            // Show progress every 1000 samples
-            if (stats.sample_count % 1000 == 0) {
-                printf("Samples collected: %d, current latency: %lld ns\n", 
-                       stats.sample_count, latency);
-            }
+        int err = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_wake, NULL);
+        if (err == EINTR) {
+            // Interrupted by a signal: sleep on until the same wake-up time
+            continue;
         }
+        if (err != 0) {
+            printf("clock_nanosleep: %s\n", strerror(err));
+            break;
+        }
+        
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        latency = timespec_diff_ns(&now, &next_wake);
+        if (latency < 0) latency = 0;
+        
+        stats.latency_samples[stats.sample_count] = latency;
+        stats.total_latency += latency;
+        
+        if (latency > stats.max_latency) {
+            stats.max_latency = latency;
+        }
+        if (latency < stats.min_latency) {
+            stats.min_latency = latency;
+        }
+        
+        stats.sample_count++;
+        
+        // Show progress every 1000 samples
+        if (stats.sample_count % 1000 == 0) {
+            printf("Samples collected: %d, current latency: %lld ns\n", 
+                   stats.sample_count, latency);
+        }
+        
+        next_period(&next_wake, &now);
     }
     
     if (stats.sample_count >= stats.sample_capacity) {
@@ -548,8 +587,8 @@ int create_thread(pthread_t *thread, void *(*start)(void *), void *arg) {
 }
 
 // Number of samples to make room for: every sample of a run of the given
-// duration. A sample takes at least one period, so there are at most
-// SAMPLES_PER_SEC of them per second; the extra second covers the time the
+// duration. There is one sample per period, so at most SAMPLES_PER_SEC of
+// them per second; the extra second covers the time the
 // threads take to start and stop. Runs longer than MAX_BUFFER_SECONDS get
 // the largest buffer (about 27 MiB) and end when it is full.
 int sample_capacity_for(int duration) {
