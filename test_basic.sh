@@ -84,6 +84,27 @@ else
     exit 1
 fi
 
+# Test 8: Periods that pass without a sample are reported. The process is
+# stopped for a while in the middle of a run, so the measurement thread
+# wakes up hundreds of periods late.
+echo "Test 8: Missed periods..."
+"$RT_DEMO" 2 > "$OUTPUT" 2>&1 &
+pid=$!
+sleep 1
+kill -STOP "$pid"
+sleep 0.4
+kill -CONT "$pid"
+status=0
+wait "$pid" || status=$?
+missed=$(sed -n 's/^Periods missed: \([0-9]*\) .*/\1/p' "$OUTPUT")
+if [[ $status -eq 0 && -n "$missed" && "$missed" -ge 200 ]]; then
+    echo "✓ Missed periods reported ($missed)"
+else
+    echo "✗ Missed periods not reported (exit status $status, missed: '${missed}')"
+    cat "$OUTPUT"
+    exit 1
+fi
+
 echo "=== Basic Test Summary ==="
 echo "✓ All basic tests passed!"
 echo "Note: For full RT testing, run with root privileges using:"

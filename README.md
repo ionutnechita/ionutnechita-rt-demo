@@ -114,9 +114,10 @@ The measurement thread runs with `SCHED_RR` priority 99 and wakes up every
 millisecond. It sleeps until absolute points in time that are exactly 1 ms
 apart (`clock_nanosleep()` with `TIMER_ABSTIME` on `CLOCK_MONOTONIC`), and the
 latency of a sample is the time at which the thread is running again minus the
-time it asked to be woken at, as in `cyclictest`. A wake-up that comes more
-than a period late is one sample; the periods that passed in the meantime are
-skipped, so such a run has fewer than 1000 samples per second.
+time it asked to be woken at, as in `cyclictest`. A wake-up that comes a
+period or more late is one sample; the periods that passed in the meantime are
+skipped, so such a run has fewer than 1000 samples per second. The statistics
+say how many were skipped (`Periods missed:`), and in how many late wake-ups.
 
 Versions before this used a relative `nanosleep()` and restarted the period
 after every wake-up, so the period was 1 ms plus the latency plus the time the
@@ -217,6 +218,7 @@ RT thread started with priority 99 on CPU 14
 
 === LATENCY STATISTICS ===
 Samples collected: 30000
+Periods missed: 0 (in 0 wake-ups that came a period or more late)
 Scheduling: SCHED_RR, priority 99
 Minimum latency: 1234 ns (1.23 μs)
 Average latency: 3456 ns (3.46 μs)

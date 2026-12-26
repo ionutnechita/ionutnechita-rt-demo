@@ -36,6 +36,8 @@ typedef struct {
     long long max_latency;
     long long min_latency;
     long long total_latency;
+    long long missed_periods;       // periods that passed without a sample
+    int late_wakeups;               // wake-ups that came a period or more late
     int rt_scheduled;   // 1 if the measurement ran with a real-time policy
 } rt_stats_t;
 
@@ -525,7 +527,14 @@ void* rt_thread(void* arg) {
                    stats.sample_count, latency);
         }
         
-        next_period(&next_wake, &now);
+        // A wake-up that came a period or more late is one sample; the
+        // periods it ran over are counted, so the statistics can say that
+        // samples are missing
+        long long missed = next_period(&next_wake, &now);
+        if (missed > 0) {
+            stats.missed_periods += missed;
+            stats.late_wakeups++;
+        }
     }
     
     if (stats.sample_count >= stats.sample_capacity) {
@@ -620,6 +629,8 @@ void calculate_statistics(void) {
     
     printf("\n=== LATENCY STATISTICS ===\n");
     printf("Samples collected: %d\n", stats.sample_count);
+    printf("Periods missed: %lld (in %d wake-ups that came a period or more late)\n",
+           stats.missed_periods, stats.late_wakeups);
     printf("Scheduling: %s\n", stats.rt_scheduled ? "SCHED_RR, priority 99"
                                                   : "SCHED_OTHER (no real-time priority)");
     printf("Minimum latency: %lld ns (%.2f μs)\n", stats.min_latency, (double)stats.min_latency / 1000.0);
