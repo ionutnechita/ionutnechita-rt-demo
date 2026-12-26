@@ -87,8 +87,21 @@ static void test_cpu_lists(void) {
     check_list("allx", NULL, 0);
     check_list("9-N", NULL, 0);                         // starts after the last CPU
     check_list("3:1/2", NULL, 0);                       // a stride needs a range
+    // Numbers are digits only: no sign and no white space in front of
+    // them, which strtol() would accept and the kernel does not
     check_list("2- 5", NULL, 0);
     check_list("2--5", NULL, 0);
+    check_list("2-+5", NULL, 0);
+    check_list("+2-5", NULL, 0);
+    check_list(" 2-5", NULL, 0);
+    check_list("-5", NULL, 0);
+    check_list("2-0x5", NULL, 0);
+    check_list("0-7:+1/2", NULL, 0);
+    check_list("0-7:1/+2", NULL, 0);
+    check_list("0-7: 1/2", NULL, 0);
+    check_list("0-7:1/ 2", NULL, 0);
+    check_list("0,+3,7", ends, COUNT(ends));            // only the bad element is dropped
+    check_list("0,2- 5,7", ends, COUNT(ends));
     last_cpu_override = 99999;
     check_list("0-N", NULL, 0);                         // beyond cpu_set_t
     last_cpu_override = -1;
