@@ -29,19 +29,19 @@ install: $(TARGET)
 	sudo chmod +s /usr/local/bin/$(TARGET)
 
 test: $(TARGET)
-	@echo "Rulare test de 30 secunde..."
-	@echo "NOTĂ: Pentru rezultate optime, rulează cu sudo pentru privilegii RT"
+	@echo "Running a 30 second test..."
+	@echo "NOTE: uses sudo; real-time priority and locked memory need root"
 	sudo ./$(TARGET) 30
 
 help:
-	@echo "Comenzi disponibile:"
-	@echo "  make         - Compilează aplicația"
-	@echo "  make clean   - Șterge fișierele compilate"
-	@echo "  make check   - Rulează testele care nu necesită root"
-	@echo "  make install - Instalează în /usr/local/bin cu setuid"
-	@echo "  make test    - Rulează un test de 30 secunde"
-	@echo "  make help    - Afișează acest mesaj"
+	@echo "Available targets:"
+	@echo "  make         - Build the program"
+	@echo "  make clean   - Remove the built files"
+	@echo "  make check   - Run the tests that need no root"
+	@echo "  make install - Install in /usr/local/bin, setuid root"
+	@echo "  make test    - Run a 30 second test (uses sudo)"
+	@echo "  make help    - Show this message"
 	@echo ""
-	@echo "Utilizare:"
-	@echo "  ./rt_demo [durata_in_secunde]"
+	@echo "Usage:"
+	@echo "  ./rt_demo [duration_in_seconds]"
 	@echo "  sudo ./rt_demo 60"
